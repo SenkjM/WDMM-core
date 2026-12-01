@@ -24,6 +24,7 @@ pub(crate) mod ext;
 mod library_ingest;
 mod queue_api;
 mod queue_runner;
+mod range_cache;
 
 // ── Runtime singleton ─────────────────────────────────────────────────────────
 
@@ -425,11 +426,15 @@ fn driver_cache_store(
 }
 
 /// Drop the cached driver for an account (delete / edit / credential rotation).
+///
+/// Streamed byte ranges cached for the account are dropped as well: they may
+/// belong to a remote the updated credentials can no longer read.
 pub(crate) fn invalidate_account_driver(account_id: &str) {
     driver_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(account_id);
+    range_cache::cache().clear_account(account_id);
 }
 
 /// Look up an account by ID and return its (cached) WdmmVfs.
@@ -2850,6 +2855,7 @@ pub(crate) fn driver_range_stream(
     size: u64,
     start: i64,
     end: i64,
+    account_id: Option<std::sync::Arc<str>>,
 ) -> wdmm_proxy::BoxStream {
     let last: Option<u64> = if size > 0 {
         let requested = if end < 0 { size - 1 } else { (end as u64).min(size - 1) };
@@ -2861,6 +2867,66 @@ pub(crate) fn driver_range_stream(
     };
 
     let first = start.max(0) as u64;
+
+    // Account-scoped streams can use the byte-range cache: libmpv re-reads the
+    // neighbourhood of a seek target, and serving that from memory skips the
+    // whole driver/API chain. Unknown sizes are streamed without caching since
+    // block boundaries are not known up front.
+    if let (Some(account), true) = (account_id, size > 0) {
+        let account = account.to_string();
+        let stream = futures::stream::try_unfold(first, move |pos: u64| {
+            let driver = std::sync::Arc::clone(&driver);
+            let path = path.clone();
+            let account = account.clone();
+            async move {
+                if let Some(last) = last {
+                    if pos > last {
+                        return Ok(None);
+                    }
+                }
+                let index = pos / range_cache::CACHE_BLOCK;
+                let (block_start, block_end) = range_cache::block_bounds(index, size);
+                let key = (account.clone(), path.clone(), index);
+                let data = match range_cache::cache().get(&key) {
+                    Some(data) => data,
+                    None => {
+                        let bytes = wdmm_drivers::WdmmVfs::get_content_range(
+                            &*driver,
+                            &path,
+                            block_start,
+                            Some(block_end),
+                        )
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        if bytes.is_empty() {
+                            return Ok(None);
+                        }
+                        let data = std::sync::Arc::new(bytes);
+                        if data.len() as u64 == block_end - block_start + 1 {
+                            range_cache::cache().put(key, std::sync::Arc::clone(&data));
+                        }
+                        data
+                    }
+                };
+                let offset = (pos - block_start) as usize;
+                if offset >= data.len() {
+                    return Ok(None);
+                }
+                let available = data.len() - offset;
+                let want = match last {
+                    Some(last) => (last.saturating_sub(pos) + 1).min(available as u64),
+                    None => available as u64,
+                } as usize;
+                if want == 0 {
+                    return Ok(None);
+                }
+                let chunk = bytes::Bytes::copy_from_slice(&data[offset..offset + want]);
+                Ok(Some((chunk, pos + want as u64)))
+            }
+        });
+        return Box::pin(stream);
+    }
+
     let stream = futures::stream::try_unfold(first, move |pos: u64| {
         let driver = std::sync::Arc::clone(&driver);
         let path = path.clone();
@@ -2894,10 +2960,18 @@ pub(crate) fn register_account_stream(
     remote_path: String,
     name: Option<String>,
     size: u64,
+    account_id: Option<std::sync::Arc<str>>,
 ) -> Result<wdmm_proxy::Registration, String> {
     let path = remote_path;
     rt().block_on(handle.register_driver(size, name, None, None, move |start, end| {
-        driver_range_stream(std::sync::Arc::clone(&driver), path.clone(), size, start, end)
+        driver_range_stream(
+            std::sync::Arc::clone(&driver),
+            path.clone(),
+            size,
+            start,
+            end,
+            account_id.clone(),
+        )
     }))
     .map_err(|e| e.to_string())
 }
@@ -2971,10 +3045,113 @@ pub extern "C" fn wdmm_proxy_register_account(
         None => return FfiString::from("error:proxy not started — call wdmm_proxy_start first"),
     };
 
-    match register_account_stream(handle, driver, remote_path, name_opt, size) {
+    match register_account_stream(
+        handle,
+        driver,
+        remote_path,
+        name_opt,
+        size,
+        Some(std::sync::Arc::<str>::from(account_id)),
+    ) {
         Ok(reg) => {
             FfiString::from(proxy_registration_json(handle, &reg.token, &reg.path_template).to_string())
         }
+        Err(e) => FfiString::from(format!("error:{e}")),
+    }
+}
+
+/// Prefetch a byte range of an account file into the proxy range cache.
+///
+/// Ranges are block-aligned and only missing blocks are fetched, so repeated
+/// calls (e.g. libmpv re-reading around a seek target) become cheap. The proxy
+/// stream itself reads the same blocks, so prefetched data is served locally
+/// once the player asks for it.
+///
+/// ## Parameters
+/// - `account_id`  — account whose driver serves the file.
+/// - `remote_path` — path of the file within that account.
+/// - `size`        — known file size in bytes (required; prefetch needs block
+///   boundaries). `0` is rejected.
+/// - `start`/`end` — byte range; `end < 0` means "to the end of the file".
+///
+/// ## Returns
+/// `"ok:<blocks_fetched>"` or `"error:<message>"`.
+#[no_mangle]
+pub extern "C" fn wdmm_proxy_prefetch(
+    account_id: *const c_char,
+    remote_path: *const c_char,
+    size: u64,
+    start: i64,
+    end: i64,
+) -> FfiString {
+    let account_id = match ptr_to_str(account_id) {
+        Some(s) if !s.is_empty() => s,
+        _ => return FfiString::from("error:invalid account_id"),
+    };
+    let remote_path = match ptr_to_str(remote_path) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => return FfiString::from("error:invalid remote_path"),
+    };
+    if size == 0 {
+        return FfiString::from("error:unknown size");
+    }
+
+    let driver = match create_account_driver(account_id) {
+        Ok(d) => d,
+        Err(e) => return FfiString::from(format!("error:{e}")),
+    };
+
+    let first = start.max(0) as u64;
+    let last = if end < 0 {
+        size - 1
+    } else {
+        (end as u64).min(size - 1)
+    };
+    if first > last {
+        return FfiString::from("ok:0");
+    }
+
+    let account = account_id.to_string();
+    let result = rt().block_on(async move {
+        let first_block = first / range_cache::CACHE_BLOCK;
+        let last_block = last / range_cache::CACHE_BLOCK;
+        let mut fetched = 0u64;
+        for index in first_block..=last_block {
+            let (block_start, block_end) = range_cache::block_bounds(index, size);
+            let key = (account.clone(), remote_path.clone(), index);
+            if range_cache::cache().peek(&key) {
+                continue;
+            }
+            let bytes = wdmm_drivers::WdmmVfs::get_content_range(
+                &*driver,
+                &remote_path,
+                block_start,
+                Some(block_end),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if bytes.is_empty() {
+                break;
+            }
+            if bytes.len() as u64 == block_end - block_start + 1 {
+                range_cache::cache().put(key, std::sync::Arc::new(bytes));
+                fetched += 1;
+            }
+        }
+        Ok::<u64, String>(fetched)
+    });
+
+    match result {
+        Ok(fetched) => FfiString::from(format!("ok:{fetched}")),
+        Err(e) => FfiString::from(format!("error:{e}")),
+    }
+}
+
+/// Report the proxy byte-range cache counters (hits, misses, bytes, budget).
+#[no_mangle]
+pub extern "C" fn wdmm_proxy_cache_stats() -> FfiString {
+    match serde_json::to_string(&range_cache::cache().stats()) {
+        Ok(json) => FfiString::from(json),
         Err(e) => FfiString::from(format!("error:{e}")),
     }
 }
@@ -6859,6 +7036,7 @@ mod tests {
             total,
             0,
             -1,
+            None,
         ));
 
         assert_eq!(chunks.len(), 3, "2 MiB + 123 B must be served in 3 chunks");
@@ -6890,6 +7068,7 @@ mod tests {
             0,
             0,
             -1,
+            None,
         ));
 
         assert_eq!(chunks.len(), 2);
@@ -6911,6 +7090,7 @@ mod tests {
             1000,
             10,
             19,
+            None,
         ));
         assert_eq!(chunks.len(), 1);
         assert_eq!(join_ok(&chunks), data[10..20].to_vec());
@@ -6924,6 +7104,7 @@ mod tests {
             1000,
             1000,
             -1,
+            None,
         ));
         assert!(chunks.is_empty());
         assert!(driver.calls().is_empty());
@@ -6939,6 +7120,7 @@ mod tests {
             0,
             0,
             -1,
+            None,
         ));
         assert!(chunks.is_empty(), "empty chunk must end the stream, not loop");
         assert_eq!(driver.calls().len(), 1, "must not re-probe after an empty chunk");
@@ -6955,12 +7137,63 @@ mod tests {
             2 * STREAM_CHUNK,
             0,
             -1,
+            None,
         ));
         assert_eq!(chunks.len(), 2);
         assert!(chunks[0].is_ok());
         let err = chunks[1].as_ref().unwrap_err();
         assert!(err.to_string().contains("boom"), "unexpected error: {err}");
         assert_eq!(driver.calls().len(), 2, "stream must stop after the error");
+    }
+
+    /// Account-scoped streams go through the byte-range cache: a second read of
+    /// the same block must not touch the driver again, and ranges that straddle
+    /// a block boundary must stitch cached and freshly fetched blocks together.
+    #[test]
+    fn account_stream_reuses_cached_blocks() {
+        let _guard = global_test_lock().lock().unwrap();
+        let total = range_cache::CACHE_BLOCK * 2 + 7;
+        let data: Vec<u8> = (0..total as usize).map(|i| (i % 251) as u8).collect();
+        let driver = FakeRangeDriver::new(data.clone());
+        let account = std::sync::Arc::<str>::from("acc-range-cache");
+
+        let first_end = (range_cache::CACHE_BLOCK - 5) as i64;
+        let chunks = collect_chunks(driver_range_stream(
+            driver.clone(),
+            "/v/cache.bin".into(),
+            total,
+            10,
+            first_end,
+            Some(account.clone()),
+        ));
+        assert_eq!(join_ok(&chunks), data[10..=first_end as usize].to_vec());
+        assert_eq!(driver.calls().len(), 1, "one block fetch serves the first read");
+
+        // Same block again: fully served from the cache.
+        let chunks = collect_chunks(driver_range_stream(
+            driver.clone(),
+            "/v/cache.bin".into(),
+            total,
+            0,
+            100,
+            Some(account.clone()),
+        ));
+        assert_eq!(join_ok(&chunks), data[..=100].to_vec());
+        assert_eq!(driver.calls().len(), 1, "cached block must not hit the driver");
+
+        // Straddle the block boundary: only block 1 is missing.
+        let start = (range_cache::CACHE_BLOCK - 10) as i64;
+        let end = (range_cache::CACHE_BLOCK + 10) as i64;
+        let chunks = collect_chunks(driver_range_stream(
+            driver.clone(),
+            "/v/cache.bin".into(),
+            total,
+            start,
+            end,
+            Some(account.clone()),
+        ));
+        assert_eq!(join_ok(&chunks), data[start as usize..=end as usize].to_vec());
+        assert_eq!(driver.calls().len(), 2, "only the missing block is fetched");
     }
 
     /// End-to-end: register a fake driver stream on the real proxy, then fetch
@@ -6989,6 +7222,7 @@ mod tests {
                 "/media/big.mkv".into(),
                 Some("big.mkv".into()),
                 total,
+                None,
             )
             .expect("register account stream");
             let json = proxy_registration_json(handle, &reg.token, &reg.path_template);

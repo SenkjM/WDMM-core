@@ -1101,7 +1101,7 @@ async fn register_driver_stream(
     let stream_driver = Arc::clone(&driver);
     handle
         .register_driver(size, name, None, None, move |start, end| {
-            driver_range_stream(Arc::clone(&stream_driver), path.clone(), size, start, end)
+            driver_range_stream(Arc::clone(&stream_driver), path.clone(), size, start, end, None)
         })
         .await
         .map_err(|e| e.to_string())

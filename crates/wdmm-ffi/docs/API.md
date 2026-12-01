@@ -35,8 +35,21 @@ Bind modes: `"loopback"`, `"lan_any"`, `"lan_if:<ip>"`, `"explicit:<addr>"`.
 ### `pub extern "C" fn wdmm_proxy_register_account(account_id: *const c_char, remote_path: *const c_char, name: *const c_char, size: u64) -> FfiString`
 Returns `{"token","path_template","host","port"}`; the caller builds
 `http://{host}:{port}{path_template}`. Core resolves the driver from the account
-and streams byte ranges in 1 MiB `get_content_range` chunks — no Dart callback
+and streams byte ranges in 4 MiB `get_content_range` chunks — no Dart callback
 and no Dart-side byte buffering is involved.
+
+Account-scoped streams read through a process-wide byte-range cache (1 MiB
+blocks, LRU, 128 MiB default budget): the block covering a requested position is
+fetched once and served from memory afterwards, which matters for players that
+re-read around a seek target. `wdmm_proxy_prefetch` warms the same cache before
+the player asks; `invalidate_account_driver` clears a whole account's blocks.
+
+### `pub extern "C" fn wdmm_proxy_prefetch(account_id: *const c_char, remote_path: *const c_char, size: u64, start: i64, end: i64) -> FfiString`
+Block-aligned prefetch of `[start, end]` into the cache; only missing blocks are
+fetched. `size` must be known (`0` is rejected), `end < 0` means end-of-file.
+Returns `"ok:<blocks fetched>"` or `"error:…"`.
+### `pub extern "C" fn wdmm_proxy_cache_stats() -> FfiString`
+Returns `{"bytes","blocks","hits","misses","budget"}` for the byte-range cache.
 
 ## Account file transfer
 ### `pub extern "C" fn wdmm_account_download_to_file(account_id: *const c_char, path: *const c_char, local_path: *const c_char, resume_from: *const c_char) -> FfiString`
