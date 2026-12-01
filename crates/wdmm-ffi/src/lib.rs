@@ -3156,6 +3156,23 @@ pub extern "C" fn wdmm_proxy_cache_stats() -> FfiString {
     }
 }
 
+/// Resize the proxy byte-range cache budget (`limit_bytes`).
+///
+/// The settings UI calls this at startup and whenever the user changes the
+/// limit; shrinking evicts LRU blocks immediately.
+#[no_mangle]
+pub extern "C" fn wdmm_proxy_cache_set_budget(limit_bytes: u64) -> FfiString {
+    range_cache::cache().set_budget(limit_bytes);
+    FfiString::from("ok")
+}
+
+/// Drop every cached byte-range block (manual "clear cache" action).
+#[no_mangle]
+pub extern "C" fn wdmm_proxy_cache_clear() -> FfiString {
+    range_cache::cache().clear();
+    FfiString::from("ok")
+}
+
 /// Discover DLNA/UPnP MediaRenderer devices on the LAN using SSDP.
 ///
 /// `timeout_ms` — discovery window in milliseconds (clamped to 200–10000).

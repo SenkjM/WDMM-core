@@ -39,7 +39,7 @@ and streams byte ranges in 4 MiB `get_content_range` chunks — no Dart callback
 and no Dart-side byte buffering is involved.
 
 Account-scoped streams read through a process-wide byte-range cache (1 MiB
-blocks, LRU, 128 MiB default budget): the block covering a requested position is
+blocks, LRU, 1 GiB default budget, runtime-adjustable): the block covering a requested position is
 fetched once and served from memory afterwards, which matters for players that
 re-read around a seek target. `wdmm_proxy_prefetch` warms the same cache before
 the player asks; `invalidate_account_driver` clears a whole account's blocks.
@@ -50,6 +50,13 @@ fetched. `size` must be known (`0` is rejected), `end < 0` means end-of-file.
 Returns `"ok:<blocks fetched>"` or `"error:…"`.
 ### `pub extern "C" fn wdmm_proxy_cache_stats() -> FfiString`
 Returns `{"bytes","blocks","hits","misses","budget"}` for the byte-range cache.
+
+### `pub extern "C" fn wdmm_proxy_cache_set_budget(limit_bytes: u64) -> FfiString`
+Resizes the cache budget (bytes); shrinking evicts LRU blocks immediately.
+Returns `"ok"`.
+
+### `pub extern "C" fn wdmm_proxy_cache_clear() -> FfiString`
+Drops every cached byte-range block. Returns `"ok"`.
 
 ## Account file transfer
 ### `pub extern "C" fn wdmm_account_download_to_file(account_id: *const c_char, path: *const c_char, local_path: *const c_char, resume_from: *const c_char) -> FfiString`

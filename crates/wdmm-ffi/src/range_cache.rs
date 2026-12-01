@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// still giving mpv's ~1 s readahead a few blocks of headroom.
 pub(crate) const CACHE_BLOCK: u64 = 1024 * 1024;
 
-/// Default memory budget for cached content bytes.
-pub(crate) const DEFAULT_BUDGET: u64 = 128 * 1024 * 1024;
+/// Default memory budget for cached content bytes (1 GiB). The settings UI
+/// overrides it at startup via [`RangeCache::set_budget`].
+pub(crate) const DEFAULT_BUDGET: u64 = 1024 * 1024 * 1024;
 
 /// `(account id, remote path, block index)`.
 pub(crate) type CacheKey = (String, String, u64);
@@ -31,6 +32,7 @@ struct Blocks {
     /// LRU order: front = oldest, back = newest.
     order: VecDeque<CacheKey>,
     bytes: u64,
+    budget: u64,
     hits: u64,
     misses: u64,
 }
@@ -45,15 +47,16 @@ pub(crate) struct CacheStats {
 }
 
 pub(crate) struct RangeCache {
-    budget: u64,
     blocks: Mutex<Blocks>,
 }
 
 impl RangeCache {
     pub(crate) fn new(budget: u64) -> Self {
         Self {
-            budget,
-            blocks: Mutex::new(Blocks::default()),
+            blocks: Mutex::new(Blocks {
+                budget,
+                ..Blocks::default()
+            }),
         }
     }
 
@@ -94,7 +97,21 @@ impl RangeCache {
         }
         blocks.order.push_back(key);
         blocks.bytes += data.len() as u64;
-        while blocks.bytes > self.budget {
+        while blocks.bytes > blocks.budget {
+            let Some(oldest) = blocks.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = blocks.entries.remove(&oldest) {
+                blocks.bytes = blocks.bytes.saturating_sub(old.len() as u64);
+            }
+        }
+    }
+
+    /// Changes the byte budget and evicts down to it immediately.
+    pub(crate) fn set_budget(&self, budget: u64) {
+        let mut blocks = self.lock();
+        blocks.budget = budget;
+        while blocks.bytes > blocks.budget {
             let Some(oldest) = blocks.order.pop_front() else {
                 break;
             };
@@ -136,7 +153,7 @@ impl RangeCache {
             blocks: blocks.entries.len() as u64,
             hits: blocks.hits,
             misses: blocks.misses,
-            budget: self.budget,
+            budget: blocks.budget,
         }
     }
 }
@@ -203,6 +220,19 @@ mod tests {
         assert!(!cache.peek(&key("a", "/f", 0)));
         assert!(cache.peek(&key("b", "/f", 0)));
         assert_eq!(cache.stats().bytes, 8);
+    }
+
+    #[test]
+    fn set_budget_evicts_immediately() {
+        let cache = RangeCache::new(1024);
+        for index in 0..4u64 {
+            cache.put(key("a", "/f", index), Arc::new(vec![index as u8; 16]));
+        }
+        assert_eq!(cache.stats().bytes, 64);
+        cache.set_budget(32);
+        assert_eq!(cache.stats().budget, 32);
+        assert!(cache.stats().bytes <= 32, "evicted down to the new budget");
+        assert!(cache.peek(&key("a", "/f", 3)), "newest blocks survive");
     }
 
     #[test]
