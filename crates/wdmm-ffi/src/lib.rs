@@ -3476,7 +3476,7 @@ pub extern "C" fn wdmm_track_upsert(json: *const c_char) -> FfiString {
     }
 }
 
-/// Get a track by id. Returns the track as JSON or `"null"` if not found.
+/// Get a library item by id (physical track or CUE slice). Returns JSON or `"null"`.
 /// Returns `"error:<message>"` on storage error.
 #[no_mangle]
 pub extern "C" fn wdmm_track_get(id: *const c_char) -> FfiString {
@@ -3484,17 +3484,17 @@ pub extern "C" fn wdmm_track_get(id: *const c_char) -> FfiString {
         Some(s) => s,
         None => return FfiString::from("error:null id pointer"),
     };
-    match global_library_db().get_track(id) {
+    match global_library_db().get_library_item(id) {
         Ok(Some(t)) => FfiString::from(serde_json::to_string(&t).unwrap_or_else(|_| "{}".into())),
         Ok(None) => FfiString::from("null"),
         Err(e) => FfiString::from(format!("error:{e}")),
     }
 }
 
-/// List all tracks. Returns a JSON array.
+/// List library items (physical tracks plus CUE virtual slices). Returns a JSON array.
 #[no_mangle]
 pub extern "C" fn wdmm_track_list() -> FfiString {
-    match global_library_db().list_tracks() {
+    match global_library_db().list_library_items() {
         Ok(tracks) => FfiString::from(
             serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into()),
         ),
@@ -3502,7 +3502,8 @@ pub extern "C" fn wdmm_track_list() -> FfiString {
     }
 }
 
-/// Search tracks by title/artist. `query` is a case-insensitive substring.
+/// Search library items by title/artist/album. `query` is a case-insensitive substring.
+/// Physical tracks still go through FTS; CUE slices are matched and merged in.
 /// Returns a JSON array.
 #[no_mangle]
 pub extern "C" fn wdmm_track_search(query: *const c_char) -> FfiString {
@@ -3510,7 +3511,7 @@ pub extern "C" fn wdmm_track_search(query: *const c_char) -> FfiString {
         Some(s) => s,
         None => return FfiString::from("error:null query pointer"),
     };
-    match global_library_db().search_tracks(q) {
+    match global_library_db().search_library_items(q) {
         Ok(tracks) => FfiString::from(
             serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into()),
         ),

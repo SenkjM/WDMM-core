@@ -2151,11 +2151,7 @@ impl LibraryDatabase {
     /// Adopting a peer record must keep the peer's `engine_updated_at`, or the
     /// very next sync would read the row as a fresh local edit and push it
     /// back.
-    pub fn insert_account_at(
-        &self,
-        account: &CloudAccount,
-        updated_at: i64,
-    ) -> StorageResult<()> {
+    pub fn insert_account_at(&self, account: &CloudAccount, updated_at: i64) -> StorageResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN;")?;
         let result = (|| -> StorageResult<()> {
@@ -2337,8 +2333,7 @@ impl LibraryDatabase {
 
     pub fn mark_deleted_accounts_pushed(&self, ids: &[String]) -> StorageResult<()> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("UPDATE deleted_accounts SET pushed = 1 WHERE id = ?1")?;
+        let mut stmt = conn.prepare("UPDATE deleted_accounts SET pushed = 1 WHERE id = ?1")?;
         for id in ids {
             stmt.execute(params![id])?;
         }
@@ -2384,6 +2379,64 @@ impl LibraryDatabase {
         )?;
         let rows = stmt.query_map([], row_to_track)?;
         rows.map(|r| r.map_err(StorageError::from)).collect()
+    }
+
+    /// Library UI / FFI projection: physical tracks plus CUE virtual slices.
+    ///
+    /// When a file has cue slices, those slices are listed and the uncut
+    /// container row is omitted. `list_tracks` itself stays the physical
+    /// `tracks` table (sync / ingest counts).
+    pub fn list_library_items(&self) -> StorageResult<Vec<LibraryListItem>> {
+        let tracks = self.list_tracks()?;
+        let slices = self.list_cue_slices()?;
+        let albums = self.list_cue_albums()?;
+        Ok(merge_library_items(tracks, slices, albums))
+    }
+
+    /// Search the library projection (physical tracks + CUE slices) by
+    /// case-insensitive substring on title, artist, album, or album artist.
+    pub fn search_library_items(&self, query: &str) -> StorageResult<Vec<LibraryListItem>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let slices = self.list_cue_slices()?;
+        let albums = self.list_cue_albums()?;
+        let needle = q.to_lowercase();
+        let mut items: Vec<LibraryListItem> = self
+            .search_tracks(q)?
+            .into_iter()
+            .filter(|t| !is_sliced_parent(t, &slices))
+            .map(|t| LibraryListItem::from_track(&t))
+            .collect();
+        let existing: std::collections::HashSet<String> =
+            items.iter().map(|item| item.id.clone()).collect();
+        for slice in &slices {
+            let cue_path = cue_remote_path_for(&albums, &slice.cue_id);
+            let item = LibraryListItem::from_slice(slice, cue_path);
+            if !existing.contains(&item.id) && library_item_matches(&item, &needle) {
+                items.push(item);
+            }
+        }
+        items.sort_by_key(|a| a.title.to_lowercase());
+        Ok(items)
+    }
+
+    /// Fetch one library projection row by id (`tracks.id` or `cue_slices.music_id`).
+    /// Hidden parent files that have cue slices are not returned.
+    pub fn get_library_item(&self, id: &str) -> StorageResult<Option<LibraryListItem>> {
+        let slices = self.list_cue_slices()?;
+        if let Some(slice) = slices.iter().find(|s| s.music_id == id) {
+            let albums = self.list_cue_albums()?;
+            let cue_path = cue_remote_path_for(&albums, &slice.cue_id);
+            return Ok(Some(LibraryListItem::from_slice(slice, cue_path)));
+        }
+        match self.get_track(id)? {
+            Some(track) if !is_sliced_parent(&track, &slices) => {
+                Ok(Some(LibraryListItem::from_track(&track)))
+            }
+            _ => Ok(None),
+        }
     }
 
     // ── Album/Artist aggregation (schema v7) ────────────────────────────────────
@@ -5736,6 +5789,204 @@ fn row_to_manga(row: &rusqlite::Row<'_>) -> rusqlite::Result<Manga> {
     })
 }
 
+/// FFI / Dart library-list row: a physical [`LibraryTrack`] or a CUE slice
+/// with the clip and cue identity fields Dart [`LibraryTrack`] needs.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LibraryListItem {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    pub remote_path: String,
+    pub account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub rev: i64,
+    pub cover_state: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cue_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cue_remote_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cue_track_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_music_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_remote_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_start_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_end_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_missing: Option<i64>,
+}
+
+impl LibraryListItem {
+    fn from_track(track: &LibraryTrack) -> Self {
+        Self {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            remote_path: track.remote_path.clone(),
+            account_id: track.account_id.clone(),
+            source_name: Some(track.account_id.clone()),
+            size: track.size,
+            modified: track.modified,
+            album_id: track.album_id.clone(),
+            artist_id: track.artist_id.clone(),
+            album: track.album.clone(),
+            album_artist: track.album_artist.clone(),
+            duration_ms: track.duration_ms,
+            genre: track.genre.clone(),
+            track_number: track.track_number,
+            disc_number: track.disc_number,
+            year: track.year,
+            mime_type: track.mime_type.clone(),
+            rev: track.rev,
+            cover_state: track.cover_state,
+            file_name: None,
+            bitrate: None,
+            sample_rate: None,
+            track_total: None,
+            disc_total: None,
+            cue_id: None,
+            cue_remote_path: None,
+            cue_track_index: None,
+            audio_music_id: None,
+            audio_remote_path: None,
+            clip_start_ms: None,
+            clip_end_ms: None,
+            cache_group_id: None,
+            remote_missing: None,
+        }
+    }
+
+    fn from_slice(slice: &CueSlice, cue_remote_path: Option<String>) -> Self {
+        let title = slice
+            .title
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slice.file_name.clone());
+        Self {
+            id: slice.music_id.clone(),
+            title,
+            artist: slice.artist.clone(),
+            remote_path: slice.remote_path.clone(),
+            account_id: slice.source_name.clone(),
+            source_name: Some(slice.source_name.clone()),
+            size: 0,
+            modified: None,
+            album_id: None,
+            artist_id: None,
+            album: slice.album.clone(),
+            album_artist: slice.album_artist.clone(),
+            duration_ms: slice.duration_ms.unwrap_or(0),
+            genre: slice.genre.clone(),
+            track_number: slice.track_number.map(|n| n as i32),
+            disc_number: slice.disc_number.map(|n| n as i32),
+            year: slice.year.map(|n| n as i32),
+            mime_type: None,
+            rev: slice.rev,
+            cover_state: slice.cover_state,
+            file_name: Some(slice.file_name.clone()),
+            bitrate: slice.bitrate,
+            sample_rate: slice.sample_rate,
+            track_total: slice.track_total,
+            disc_total: slice.disc_total,
+            cue_id: Some(slice.cue_id.clone()),
+            cue_remote_path,
+            cue_track_index: Some(slice.track_index),
+            audio_music_id: Some(slice.audio_music_id.clone()),
+            audio_remote_path: slice.audio_remote_path.clone(),
+            clip_start_ms: slice.clip_start_ms,
+            clip_end_ms: slice.clip_end_ms,
+            cache_group_id: slice.cache_group_id.clone(),
+            remote_missing: Some(slice.remote_missing),
+        }
+    }
+}
+
+fn cue_remote_path_for(albums: &[CueAlbum], cue_id: &str) -> Option<String> {
+    albums
+        .iter()
+        .find(|a| a.cue_id == cue_id)
+        .map(|a| a.cue_remote_path.clone())
+}
+
+fn is_sliced_parent(track: &LibraryTrack, slices: &[CueSlice]) -> bool {
+    slices.iter().any(|s| {
+        s.audio_music_id == track.id
+            || (s.source_name == track.account_id
+                && s.audio_remote_path
+                    .as_deref()
+                    .is_some_and(|p| p == track.remote_path))
+    })
+}
+
+fn merge_library_items(
+    tracks: Vec<LibraryTrack>,
+    slices: Vec<CueSlice>,
+    albums: Vec<CueAlbum>,
+) -> Vec<LibraryListItem> {
+    let mut items: Vec<LibraryListItem> = tracks
+        .into_iter()
+        .filter(|t| !is_sliced_parent(t, &slices))
+        .map(|t| LibraryListItem::from_track(&t))
+        .collect();
+    for slice in &slices {
+        let cue_path = cue_remote_path_for(&albums, &slice.cue_id);
+        items.push(LibraryListItem::from_slice(slice, cue_path));
+    }
+    items.sort_by_key(|a| a.title.to_lowercase());
+    items
+}
+
+fn library_item_matches(item: &LibraryListItem, needle: &str) -> bool {
+    fn contains(value: &Option<String>, needle: &str) -> bool {
+        value
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(needle))
+    }
+    item.title.to_lowercase().contains(needle)
+        || contains(&item.artist, needle)
+        || contains(&item.album, needle)
+        || contains(&item.album_artist, needle)
+}
+
 /// Map a rusqlite `Row` (in the v7 column order) to a `LibraryTrack`.
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryTrack> {
     let modified_ts: Option<i64> = row.get(6)?;
@@ -7668,6 +7919,101 @@ mod tests {
         );
         db.delete_cue_album("test-source", "/path/album.cue")
             .unwrap();
+    }
+
+    #[test]
+    fn library_items_project_cue_slices_and_hide_parent() {
+        let db = LibraryDatabase::open(std::path::Path::new(":memory:")).unwrap();
+        let now = Utc::now();
+
+        db.insert_track(&LibraryTrack {
+            id: "audio-test-001".into(),
+            title: "Album File".into(),
+            remote_path: "/path/album.flac".into(),
+            account_id: "test-source".into(),
+            size: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+        db.insert_track(&LibraryTrack {
+            id: "plain-1".into(),
+            title: "Zebra Song".into(),
+            artist: Some("Solo".into()),
+            remote_path: "/path/zebra.mp3".into(),
+            account_id: "test-source".into(),
+            size: 500,
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_cue_album(&CueAlbum {
+            cue_id: "cue-test".into(),
+            source_name: "test-source".into(),
+            cue_remote_path: "/path/album.cue".into(),
+            title: Some("Test Album".into()),
+            performer: Some("Test Artist".into()),
+            cache_group_id: Some("cache-grp-001".into()),
+            created_at: now.to_rfc3339(),
+        })
+        .unwrap();
+        db.upsert_cue_slice(&CueSlice {
+            music_id: "slice-test-001".into(),
+            cue_id: "cue-test".into(),
+            audio_music_id: "audio-test-001".into(),
+            source_name: "test-source".into(),
+            remote_path: "/path/album.flac#cue:1".into(),
+            file_name: "track01.mp3".into(),
+            track_index: 1,
+            title: Some("Track 1".into()),
+            artist: Some("Track Artist".into()),
+            album: Some("Test Album".into()),
+            duration_ms: Some(240_000),
+            clip_start_ms: Some(0),
+            clip_end_ms: Some(240_000),
+            audio_remote_path: Some("/path/album.flac".into()),
+            last_downloaded_at: now.to_rfc3339(),
+            last_tag_read_at: now.to_rfc3339(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Physical table still lists the container file.
+        let physical = db.list_tracks().unwrap();
+        assert_eq!(physical.len(), 2);
+        assert!(physical.iter().any(|t| t.id == "audio-test-001"));
+
+        let items = db.list_library_items().unwrap();
+        let ids: Vec<_> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["slice-test-001", "plain-1"]);
+        let slice = items.iter().find(|i| i.id == "slice-test-001").unwrap();
+        assert_eq!(slice.cue_remote_path.as_deref(), Some("/path/album.cue"));
+        assert_eq!(slice.cue_track_index, Some(1));
+        assert_eq!(slice.clip_start_ms, Some(0));
+        assert_eq!(slice.clip_end_ms, Some(240_000));
+        assert_eq!(slice.audio_remote_path.as_deref(), Some("/path/album.flac"));
+        assert_eq!(slice.source_name.as_deref(), Some("test-source"));
+        assert_eq!(slice.remote_path, "/path/album.flac#cue:1");
+
+        assert!(db.get_library_item("audio-test-001").unwrap().is_none());
+        assert_eq!(
+            db.get_library_item("slice-test-001")
+                .unwrap()
+                .unwrap()
+                .title,
+            "Track 1"
+        );
+        assert_eq!(
+            db.get_library_item("plain-1").unwrap().unwrap().title,
+            "Zebra Song"
+        );
+
+        let found = db.search_library_items("track 1").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "slice-test-001");
+        let found = db.search_library_items("zebra").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "plain-1");
+        assert!(db.search_library_items("album file").unwrap().is_empty());
     }
 
     #[test]
@@ -9963,7 +10309,6 @@ mod v17_queue_cache_tests {
         assert!(db.cache_group_paths("cue1").unwrap().is_empty());
     }
 }
-
 
 #[cfg(test)]
 mod rev_clock_tests {
