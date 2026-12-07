@@ -114,6 +114,19 @@ playlist and moves to `playing`.
 ### `pub extern "C" fn wdmm_dlna_sink_protocol_info_json(renderer_location: *const c_char) -> FfiString`
 ### `pub extern "C" fn wdmm_dlna_discover_ext_json(timeout_ms: u32) -> FfiString`
 
+## Source name binding
+### `pub extern "C" fn wdmm_source_rebind(from: *const c_char, to: *const c_char) -> FfiString`
+One transaction that moves every library row bound to source name `from` onto
+`to` and rehashes the name-derived ids (`LibraryDatabase::rebind_source`). Used
+when a file source is renamed and when a deleted source's entries move to
+another source. Returns the `SourceRebind` JSON
+(`{tracks, cue_slices, mangas, music_files:[{from_source,to_source,remote_path}],
+manga_files:[{from_id,to_id,from_source,to_source,remote_path}]}`) or
+`"error:…"`; the host renames the listed cover / cache files.
+
+Crypt accounts resolve their wrapped source by `source_account_id_name` first
+(names are unique), falling back to the device-local `source_account_id`.
+
 ## From Dart
 Dart owns every registration: it holds the token, builds the URL from the
 returned `host`/`port`/`path_template`, and polls `wdmm_dlna_session_state` until

@@ -271,12 +271,8 @@ pub fn build_backup_bytes(
 ) -> SyncResult<Vec<u8>> {
     let mut sections: Vec<(u8, Vec<u8>, Codec)> = Vec::new();
 
-    // Load accounts once for both tracks and credentials sections
+    // Library rows are bound by source name; account ids never leave the device.
     let accounts = lib.list_accounts()?;
-    let account_map: std::collections::HashMap<String, String> = accounts
-        .iter()
-        .map(|a| (a.id.clone(), a.display_name.clone()))
-        .collect();
 
     // 1. META section
     let tracks = lib.list_tracks()?;
@@ -309,8 +305,7 @@ pub fn build_backup_bytes(
     // Regular tracks
     for t in &tracks {
         let mut rec = BTreeMap::new();
-        let source_name = account_map.get(&t.account_id).map(|s| s.as_str()).unwrap_or(&t.account_id);
-        rec.insert(TAG_TRACK_SOURCE, RecordValue::Str(source_name.to_string()));
+        rec.insert(TAG_TRACK_SOURCE, RecordValue::Str(t.account_id.clone()));
         rec.insert(TAG_TRACK_REMOTE_PATH, RecordValue::Str(t.remote_path.clone()));
         let file_name = t.remote_path.rsplit('/').next().unwrap_or(&t.remote_path);
         rec.insert(TAG_TRACK_FILENAME, RecordValue::Str(file_name.to_string()));
@@ -430,16 +425,11 @@ pub fn build_backup_bytes(
         // One stem per track_record entry in order: regular tracks first, then CUE slices.
         let mut all_stems: Vec<String> = tracks
             .iter()
-            .map(|t| {
-                let source = account_map
-                    .get(&t.account_id)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&t.account_id);
-                cover::music_cover_stem(source, &t.remote_path)
-            })
+            .map(|t| cover::music_cover_stem(&t.account_id, &t.remote_path))
             .collect();
+        // CUE slices share their backing audio file's thumb.
         for s in &cue_slices {
-            all_stems.push(cover::music_cover_stem(&s.source_name, &s.remote_path));
+            all_stems.push(cover::music_cover_stem(&s.source_name, slice_cover_path(s)));
         }
         let (cover_bytes, cover_indices) =
             cover::build_cover_section(&roots.music_covers_dir, &all_stems);
@@ -463,7 +453,9 @@ pub fn build_backup_bytes(
         let mut vault_records = Vec::new();
         for a in &accounts {
             let mut rec = BTreeMap::new();
-            rec.insert(TAG_VAULT_ID, RecordValue::Str(a.id.clone()));
+            // Readers bind accounts by name; the id tag only keeps older readers
+            // (which skip id-less records) working, so it carries the name too.
+            rec.insert(TAG_VAULT_ID, RecordValue::Str(a.display_name.clone()));
             rec.insert(TAG_VAULT_NAME, RecordValue::Str(a.display_name.clone()));
             rec.insert(TAG_VAULT_PROVIDER, RecordValue::Str(a.provider_type.clone()));
             if let Some(ref url) = a.base_url {
@@ -657,6 +649,15 @@ pub fn build_backup_bytes(
 
     let bk = build_wmp_container(&sections, MAGIC_BK);
     envelope_encrypt(&bk, passphrase)
+}
+
+/// Path whose thumb a CUE slice shows: its backing audio file.
+fn slice_cover_path(slice: &wdmm_storage::CueSlice) -> &str {
+    slice
+        .audio_remote_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .unwrap_or(&slice.remote_path)
 }
 
 pub fn restore_backup_bytes(
@@ -1794,9 +1795,10 @@ mod tests {
             base_url: None,
             credentials_encrypted: vec![],
         }).unwrap();
+        // Library rows are bound by the source name, never the account id.
         lib.upsert_track(&wdmm_core::models::LibraryTrack {
             id: "t1".into(),
-            account_id: "acc1".into(),
+            account_id: "MyVault".into(),
             remote_path: "/Music/track.mp3".into(),
             title: "Track".into(),
             artist: None, album: None, album_artist: None, genre: None,

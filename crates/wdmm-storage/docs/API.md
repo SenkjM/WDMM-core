@@ -167,10 +167,49 @@ Deletes artists and albums with zero referencing tracks. Called automatically by
 ### Cloud accounts
 
 ### `fn insert_account(&self, account: &CloudAccount) -> StorageResult<()>`
-INSERT OR REPLACE.
+Upsert by id. The account **name** is its identity across devices: names are
+unique after case folding (`account_name_key`, unique index on
+`accounts.name_key`, schema v22); a row whose name already belongs to another id
+fails with `Validation("err.accountNameTaken")`.
 ### `fn get_account(&self, id: &str) -> StorageResult<Option<CloudAccount>>`
 ### `fn list_accounts(&self) -> StorageResult<Vec<CloudAccount>>`
 ### `fn delete_account(&self, id: &str) -> StorageResult<()>`
+### `fn account_id_for_name(&self, name: &str) -> StorageResult<Option<String>>`
+Device-local id of the account with that name (case-folded). Ids are handles for
+drivers, secrets and the queue only; they are never written into library rows or
+exported as a binding.
+### `fn account_name_key(name: &str) -> String` (free function)
+`normalize_source_name(name).to_lowercase()` — mirrors Dart `accountNameKey`.
+
+### Source name binding (schema v22)
+
+Every library reference to a file source is its name: `tracks.account_id`,
+`cue_albums/cue_slices.source_name`, `mangas.source_name`, tombstones, playlist
+entries, queue `source_name` and the KV `music_library_backfill_roots`
+(`[{"sourceName","path"}]`, `BACKFILL_ROOTS_KEY`). All ids derived from it
+(`music_id`, `cue_id`, `manga_id`, cover / cache stems) hash the name.
+
+The v22 migration collapses same-name accounts (newest `updated_at` wins),
+rebinds rows an older restore bound to account UUIDs onto the account's name,
+recomputes stale ids (legacy path-only hashes; duplicates keep the higher
+`rev`) and converts the backfill roots from `accountId` to `sourceName`.
+
+### `fn rebind_source(&self, from: &str, to: &str) -> StorageResult<SourceRebind>`
+One transaction that moves every row bound to name `from` onto `to` and rehashes
+its ids: tracks, CUE albums/slices (+ cache-group ids; old CUE cache groups are
+dropped), mangas (+ pages / progress), music and manga tombstones, playlist
+entries, user-folder refs, queue rows, backfill roots. When `to` already holds the
+same item the higher `rev` wins. Used for renaming a source and for "delete a
+source, keep its entries on another source". Names compare after
+`normalize_source_name`; equal names are a no-op; an empty name is
+`Validation("err.sourceNameEmpty")`.
+
+`SourceRebind { tracks, cue_slices, mangas, music_files, manga_files }` — row
+counts, plus the local files whose names derive from the old binding
+(`MusicFileMove { from_source, to_source, remote_path }` for cover thumbs and
+audio cache; `MangaFileMove { from_id, to_id, from_source, to_source,
+remote_path }` for manga covers, page dirs and archive cache). The host renames
+them because it owns those directories.
 
 ---
 

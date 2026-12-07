@@ -2089,17 +2089,17 @@ fn resolve_crypt_source(
         return Err("err.cryptNoSourceName".into());
     }
 
+    // The source binds by name (unique, case-folded); the id is a device-local
+    // handle and only resolves configs saved on this device before a rename.
     let db = try_global_library_db().ok_or_else(|| "err.notInitialized".to_string())?;
-    let mut source = source_id
+    let mut source = source_name
         .as_deref()
-        .and_then(|id| db.get_account(id).ok().flatten());
+        .and_then(|name| db.account_id_for_name(name).ok().flatten())
+        .and_then(|id| db.get_account(&id).ok().flatten());
     if source.is_none() {
-        if let Some(name) = source_name.as_deref() {
-            source = db
-                .list_accounts()
-                .ok()
-                .and_then(|list| list.into_iter().find(|a| a.display_name == name));
-        }
+        source = source_id
+            .as_deref()
+            .and_then(|id| db.get_account(id).ok().flatten());
     }
     let source = source.ok_or_else(|| {
         format!(
@@ -3528,6 +3528,25 @@ pub extern "C" fn wdmm_track_delete(id: *const c_char) -> FfiString {
     };
     match global_library_db().delete_track(id) {
         Ok(()) => FfiString::ok(),
+        Err(e) => FfiString::from(format!("error:{e}")),
+    }
+}
+
+/// Move every library row bound to source name `from` onto `to` (rename, or
+/// keep a deleted source's entries on another source), in one transaction.
+///
+/// Returns the [`wdmm_storage::SourceRebind`] report as JSON — row counts plus
+/// the cover/cache files whose names derive from the old binding, which the
+/// host renames — or `"error:…"`.
+#[no_mangle]
+pub extern "C" fn wdmm_source_rebind(from: *const c_char, to: *const c_char) -> FfiString {
+    let (Some(from), Some(to)) = (ptr_to_str(from), ptr_to_str(to)) else {
+        return FfiString::from("error:null source pointer");
+    };
+    match global_library_db().rebind_source(from, to) {
+        Ok(report) => FfiString::from(
+            serde_json::to_string(&report).unwrap_or_else(|e| format!("error:{e}")),
+        ),
         Err(e) => FfiString::from(format!("error:{e}")),
     }
 }

@@ -146,6 +146,10 @@ impl TableDiff {
 
 mod dmr_prefs;
 pub use dmr_prefs::{DmrPrefRow, DmrPrefsDatabase};
+mod source_binding;
+pub use source_binding::{
+    account_name_key, MangaFileMove, MusicFileMove, SourceRebind, BACKFILL_ROOTS_KEY,
+};
 
 /// A signed media link issued by `POST /v1/media/link` (B4.5).
 #[derive(Debug, Clone)]
@@ -1920,6 +1924,17 @@ impl LibraryDatabase {
             )?;
         }
 
+        if current_ver < 22 {
+            // The file-source name is the only binding (see `source_binding`):
+            // unique case-folded account names, and rows an older restore bound
+            // to account UUIDs / legacy path-only ids are rebound and rehashed.
+            source_binding::migrate_name_binding(&conn)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO _schema_version (version) VALUES (22)",
+                [],
+            )?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -2151,13 +2166,35 @@ impl LibraryDatabase {
     /// Adopting a peer record must keep the peer's `engine_updated_at`, or the
     /// very next sync would read the row as a fresh local edit and push it
     /// back.
+    ///
+    /// The name is the account's identity across devices: a row whose
+    /// case-folded name ([`account_name_key`]) already belongs to another id is
+    /// rejected with `err.accountNameTaken` instead of silently replacing it.
     pub fn insert_account_at(&self, account: &CloudAccount, updated_at: i64) -> StorageResult<()> {
+        let name_key = account_name_key(&account.display_name);
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("BEGIN;")?;
         let result = (|| -> StorageResult<()> {
+            let clash: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM accounts WHERE name_key = ?1 AND id <> ?2",
+                    params![name_key, &account.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(StorageError::Validation("err.accountNameTaken".to_string()));
+            }
             conn.execute(
-                "INSERT OR REPLACE INTO accounts (id, provider_type, display_name, base_url, credentials_encrypted, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO accounts (id, provider_type, display_name, base_url, credentials_encrypted, created_at, updated_at, name_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                     provider_type = excluded.provider_type,
+                     display_name = excluded.display_name,
+                     base_url = excluded.base_url,
+                     credentials_encrypted = excluded.credentials_encrypted,
+                     updated_at = excluded.updated_at,
+                     name_key = excluded.name_key",
                 params![
                     &account.id,
                     &account.provider_type,
@@ -2166,6 +2203,7 @@ impl LibraryDatabase {
                     &account.credentials_encrypted,
                     updated_at,
                     updated_at,
+                    name_key,
                 ],
             )?;
             // A live row supersedes a deletion tombstone, exactly like
@@ -6419,7 +6457,7 @@ mod tests {
     #[test]
     fn schema_v4() {
         let db = LibraryDatabase::open(std::path::Path::new(":memory:")).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
     }
 
     #[test]
@@ -8128,7 +8166,7 @@ mod tests {
     #[test]
     fn schema_v6() {
         let db = LibraryDatabase::open(std::path::Path::new(":memory:")).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         let conn = db.conn.lock().unwrap();
         let exists = |name: &str| -> bool {
@@ -8661,7 +8699,7 @@ mod tests {
     #[test]
     fn schema_v7_aggregation() {
         let db = LibraryDatabase::open(std::path::Path::new(":memory:")).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         // Upsert track with album + album_artist
         db.upsert_track(&LibraryTrack {
@@ -9106,7 +9144,7 @@ mod tests {
 
         // Open through LibraryDatabase — triggers v10 migration.
         let db = LibraryDatabase::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 21, "schema must reach v21");
+        assert_eq!(db.schema_version().unwrap(), 22, "schema must reach v22");
 
         let mangas = db.list_mangas().unwrap();
         let find = |id: &str| mangas.iter().find(|m| m.id == id).expect("manga not found");
@@ -9127,11 +9165,13 @@ mod tests {
             "empty cover_relpath → unknown(0)"
         );
 
-        let slices = db.list_cue_slices_for_cue("cue-v10").unwrap();
+        // v22 rehashes the fixture's made-up CUE ids, so look slices up by path.
+        let slices = db.list_cue_slices().unwrap();
         let find_sl = |id: &str| {
+            let path = if id == "sl-with" { "/sl/t1.virt" } else { "/sl/t2.virt" };
             slices
                 .iter()
-                .find(|s| s.music_id == id)
+                .find(|s| s.remote_path == path)
                 .expect("slice not found")
         };
 
@@ -9392,7 +9432,7 @@ mod tests {
         let db = LibraryDatabase::open(&path).expect("open db and migrate");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         let all = db.list_transcode_presets().unwrap();
         assert_eq!(
@@ -9541,7 +9581,7 @@ mod tests {
         let db = LibraryDatabase::open(&path).expect("open db and migrate");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         let all = db.list_transcode_presets().unwrap();
         let mut ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
@@ -9679,7 +9719,7 @@ mod tests {
             );
         }
 
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         let all = db.list_transcode_presets().unwrap();
         let mut ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
@@ -9797,7 +9837,7 @@ mod tests {
             );
         }
 
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         let all = db.list_transcode_presets().unwrap();
         let mut ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
@@ -10086,7 +10126,7 @@ mod v17_queue_cache_tests {
         }
 
         let db = LibraryDatabase::open(&path).expect("open db and migrate");
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         {
             let conn = db.conn.lock().unwrap();
