@@ -48,7 +48,9 @@ use tracing::{debug, info};
 use wdmm_core::models::CloudAccount;
 use wdmm_core::rev_clock::RevClock;
 use wdmm_drivers::{WdmmVfs, DriverError};
-use wdmm_storage::{LibraryDatabase, Playlist, PlaylistEntry, StorageError, SyncState};
+use wdmm_storage::{
+    account_name_key, LibraryDatabase, Playlist, PlaylistEntry, StorageError, SyncState,
+};
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -246,6 +248,33 @@ fn account_to_record(account: &CloudAccount, engine_updated_at: i64) -> wmp::Vau
     }
 }
 
+/// Accounts are one-per-name across devices: a peer's record for a name this
+/// device already has is the same account, whatever id the peer minted. Map
+/// such records onto the local id, and keep only the newest record per name.
+fn bind_records_by_name(
+    records: Vec<wmp::VaultRecordDoc>,
+    local: &[CloudAccount],
+) -> Vec<wmp::VaultRecordDoc> {
+    let local_by_name: HashMap<String, &str> = local
+        .iter()
+        .map(|a| (account_name_key(&a.display_name), a.id.as_str()))
+        .collect();
+    let mut by_name: BTreeMap<String, wmp::VaultRecordDoc> = BTreeMap::new();
+    for mut record in records {
+        let key = account_name_key(&record.name);
+        if let Some(id) = local_by_name.get(&key) {
+            record.id = (*id).to_string();
+        }
+        match by_name.get(&key) {
+            Some(kept) if kept.engine_updated_at >= record.engine_updated_at => {}
+            _ => {
+                by_name.insert(key, record);
+            }
+        }
+    }
+    by_name.into_values().collect()
+}
+
 fn account_from_record(record: &wmp::VaultRecordDoc) -> CloudAccount {
     use base64::prelude::*;
     CloudAccount {
@@ -380,6 +409,7 @@ impl SyncEngine for CredentialSyncEngine {
             .map(|(id, _)| id)
             .collect();
         let (remote, remote_deleted) = self.fetch_remote().await?;
+        let remote = bind_records_by_name(remote, &local);
         let remote_by_id: HashMap<String, &wmp::VaultRecordDoc> =
             remote.iter().map(|r| (r.id.clone(), r)).collect();
         let remote_tombs: HashMap<String, i64> = remote_deleted
@@ -2040,6 +2070,34 @@ mod tests {
             .unwrap();
         assert_eq!(purged, 1);
         assert!(db.list_deleted_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn credential_records_bind_by_name_across_devices() {
+        let driver = Arc::new(MockDriver::new());
+        let db = tmp_db();
+        db.insert_account(&account("dev-a-id", "NAS")).unwrap();
+        CredentialSyncEngine::new(Arc::clone(&db), driver.clone(), "/sync")
+            .sync_incremental()
+            .await
+            .unwrap();
+
+        // Device B created the same-name account with its own id.
+        let db2 = tmp_db();
+        db2.insert_account(&account("dev-b-id", "nas")).unwrap();
+        CredentialSyncEngine::new(Arc::clone(&db2), driver.clone(), "/sync")
+            .sync_incremental()
+            .await
+            .expect("a same-name peer record must not clash");
+        let accounts = db2.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1, "one row per name");
+        assert_eq!(accounts[0].id, "dev-b-id", "the local id stays device-local");
+
+        let snapshot = wmp::VaultDocument::decode(
+            &driver.get_content("/sync/accounts.wdmcv").await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.records.len(), 1, "the shared document keeps one record per name");
     }
 
     #[tokio::test]

@@ -2089,17 +2089,17 @@ fn resolve_crypt_source(
         return Err("err.cryptNoSourceName".into());
     }
 
+    // The source binds by name (unique, case-folded); the id is a device-local
+    // handle and only resolves configs saved on this device before a rename.
     let db = try_global_library_db().ok_or_else(|| "err.notInitialized".to_string())?;
-    let mut source = source_id
+    let mut source = source_name
         .as_deref()
-        .and_then(|id| db.get_account(id).ok().flatten());
+        .and_then(|name| db.account_id_for_name(name).ok().flatten())
+        .and_then(|id| db.get_account(&id).ok().flatten());
     if source.is_none() {
-        if let Some(name) = source_name.as_deref() {
-            source = db
-                .list_accounts()
-                .ok()
-                .and_then(|list| list.into_iter().find(|a| a.display_name == name));
-        }
+        source = source_id
+            .as_deref()
+            .and_then(|id| db.get_account(id).ok().flatten());
     }
     let source = source.ok_or_else(|| {
         format!(
@@ -3476,7 +3476,7 @@ pub extern "C" fn wdmm_track_upsert(json: *const c_char) -> FfiString {
     }
 }
 
-/// Get a track by id. Returns the track as JSON or `"null"` if not found.
+/// Get a library item by id (physical track or CUE slice). Returns JSON or `"null"`.
 /// Returns `"error:<message>"` on storage error.
 #[no_mangle]
 pub extern "C" fn wdmm_track_get(id: *const c_char) -> FfiString {
@@ -3484,17 +3484,17 @@ pub extern "C" fn wdmm_track_get(id: *const c_char) -> FfiString {
         Some(s) => s,
         None => return FfiString::from("error:null id pointer"),
     };
-    match global_library_db().get_track(id) {
+    match global_library_db().get_library_item(id) {
         Ok(Some(t)) => FfiString::from(serde_json::to_string(&t).unwrap_or_else(|_| "{}".into())),
         Ok(None) => FfiString::from("null"),
         Err(e) => FfiString::from(format!("error:{e}")),
     }
 }
 
-/// List all tracks. Returns a JSON array.
+/// List library items (physical tracks plus CUE virtual slices). Returns a JSON array.
 #[no_mangle]
 pub extern "C" fn wdmm_track_list() -> FfiString {
-    match global_library_db().list_tracks() {
+    match global_library_db().list_library_items() {
         Ok(tracks) => FfiString::from(
             serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into()),
         ),
@@ -3502,7 +3502,8 @@ pub extern "C" fn wdmm_track_list() -> FfiString {
     }
 }
 
-/// Search tracks by title/artist. `query` is a case-insensitive substring.
+/// Search library items by title/artist/album. `query` is a case-insensitive substring.
+/// Physical tracks still go through FTS; CUE slices are matched and merged in.
 /// Returns a JSON array.
 #[no_mangle]
 pub extern "C" fn wdmm_track_search(query: *const c_char) -> FfiString {
@@ -3510,7 +3511,7 @@ pub extern "C" fn wdmm_track_search(query: *const c_char) -> FfiString {
         Some(s) => s,
         None => return FfiString::from("error:null query pointer"),
     };
-    match global_library_db().search_tracks(q) {
+    match global_library_db().search_library_items(q) {
         Ok(tracks) => FfiString::from(
             serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into()),
         ),
@@ -3527,6 +3528,25 @@ pub extern "C" fn wdmm_track_delete(id: *const c_char) -> FfiString {
     };
     match global_library_db().delete_track(id) {
         Ok(()) => FfiString::ok(),
+        Err(e) => FfiString::from(format!("error:{e}")),
+    }
+}
+
+/// Move every library row bound to source name `from` onto `to` (rename, or
+/// keep a deleted source's entries on another source), in one transaction.
+///
+/// Returns the [`wdmm_storage::SourceRebind`] report as JSON — row counts plus
+/// the cover/cache files whose names derive from the old binding, which the
+/// host renames — or `"error:…"`.
+#[no_mangle]
+pub extern "C" fn wdmm_source_rebind(from: *const c_char, to: *const c_char) -> FfiString {
+    let (Some(from), Some(to)) = (ptr_to_str(from), ptr_to_str(to)) else {
+        return FfiString::from("error:null source pointer");
+    };
+    match global_library_db().rebind_source(from, to) {
+        Ok(report) => FfiString::from(
+            serde_json::to_string(&report).unwrap_or_else(|e| format!("error:{e}")),
+        ),
         Err(e) => FfiString::from(format!("error:{e}")),
     }
 }

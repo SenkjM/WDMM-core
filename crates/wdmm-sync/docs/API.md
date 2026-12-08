@@ -113,3 +113,31 @@ Entry point called by `wdmm_ffi::wdmm_sync_run`.
 
 Engine-level passes kept for tests and one-mode callers; `run_sync` dispatches to
 them and wraps their summaries.
+
+---
+
+## Backup restore — source-name binding
+
+### `fn restore_backup_bytes(lib, dmr, data, passphrase, cover_roots) -> SyncResult<String>`
+
+Restores a WDMMBK01 archive (Android binary sections or legacy Core JSON).
+Every restored row binds to the file-source **name**:
+
+- **Credentials**: accounts are matched by case-folded name (`account_name_key`).
+  A same-name local account is updated in place and keeps its device-local id;
+  a new account gets a freshly minted UUID. The backup's account id is never
+  written; it is only remembered so source fields of older backups that carry it
+  can be translated to the name.
+- **CUE albums** are restored before tracks. `cue_id` = `cue_id_for(name, cue_path)`,
+  cache group recomputed.
+- **Tracks**: `account_id` = binding name, `id` = `music_id_for_remote(name, path)`.
+- **CUE slices**: ids from `music_id_for_cue_slice` / `cue_id_for` /
+  `music_id_for_remote` (audio path); the cue path comes from the slice's
+  cue-path tag or its backup album. A slice whose cue path is unknown is skipped.
+  A missing album is created. Slice cover thumbs are written under the audio path.
+- **Playlists**: entry `source_name` resolved; non-CUE `music_id` recomputed;
+  CUE entries take the restored slice id with the same source and virtual path.
+- **Manga**: when the source changes, archive manga ids are recomputed
+  (`manga_id_for_remote`); pages, progress and cover files follow. Image albums
+  keep their ids.
+- **Settings**: backfill roots are rewritten to `{"sourceName","path"}`.

@@ -157,7 +157,7 @@ fn load_entries(ctx: &JobCtx) -> Result<Vec<RetagEntry>, String> {
 
 /// `payload_path` is relative to `<app docs>/queue_payloads` unless it is an
 /// absolute path that still exists (same rule as `scan.rs`).
-fn payload_file(ctx: &JobCtx, raw: &str) -> std::path::PathBuf {
+pub(crate) fn payload_file(ctx: &JobCtx, raw: &str) -> std::path::PathBuf {
     let candidate = std::path::PathBuf::from(raw);
     if candidate.is_absolute() {
         return candidate;

@@ -376,7 +376,9 @@ async fn ingest_cue_sheet(
         let virtual_path = thumbs::cue_virtual_remote_path(&resolved, track.number);
         let mut cover_state = 0;
         if let Some(bytes) = cover.as_deref() {
-            let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &virtual_path);
+            // Slices share their backing audio file's thumb (keyed by the
+            // audio path, which is what the library and player look up).
+            let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &resolved);
             match thumbs::write_thumb_at(bytes, &dest, COVER_THUMB_SIZE) {
                 Ok(()) => {
                     cover_state = 2;
@@ -384,7 +386,7 @@ async fn ingest_cue_sheet(
                 }
                 Err(error) => ctx
                     .progress
-                    .note(&format!("cue cover failed: {virtual_path}: {error}")),
+                    .note(&format!("cue cover failed: {resolved}: {error}")),
             }
         }
 
@@ -540,15 +542,18 @@ fn first_non_empty(values: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Album art for a CUE sheet: the first backing file's embedded art, else its
+/// sidecar image (same rule as a physical track).
 async fn cue_cover(ctx: &JobCtx, audio: &[String]) -> Option<Vec<u8>> {
     for remote in audio {
-        let Ok(item) = ctx.vfs.get(remote).await else {
-            continue;
-        };
-        let Ok(tags) = read_remote_tags(ctx, remote, item.size).await else {
-            continue;
-        };
-        if let Some(cover) = tags.cover {
+        if let Ok(item) = ctx.vfs.get(remote).await {
+            if let Ok(tags) = read_remote_tags(ctx, remote, item.size).await {
+                if let Some(cover) = tags.cover {
+                    return Some(cover);
+                }
+            }
+        }
+        if let Some(cover) = sidecar_cover(ctx, remote).await {
             return Some(cover);
         }
     }
@@ -573,7 +578,7 @@ fn cue_cover_missing(
         };
         // 1 = None; only rows that claim a cover can have a missing thumb.
         if slice.cover_state != 1 {
-            let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &virtual_path);
+            let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &resolved);
             if !dest.exists() {
                 return Ok(true);
             }
@@ -600,7 +605,7 @@ fn refresh_cue_covers(
         else {
             continue;
         };
-        let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &virtual_path);
+        let dest = thumbs::thumb_path(&ctx.paths.cover_dir, source, &resolved);
         match thumbs::write_thumb_at(bytes, &dest, COVER_THUMB_SIZE) {
             Ok(()) => {
                 slice.cover_state = 2;
@@ -1487,6 +1492,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(track.cover_state, 2);
+    }
+
+    #[tokio::test]
+    async fn cue_cover_falls_back_to_the_sidecar_and_is_keyed_by_the_audio_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = memory_db();
+        db.save_kv(SIDECAR_ENABLED_KEY, "true").unwrap();
+        let cue_text = "FILE \"album.mp3\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+        let vfs = Arc::new(
+            FakeVfs::new()
+                .with("/Music/Album/album.cue", cue_text.as_bytes().to_vec())
+                .with("/Music/Album/album.mp3", mp3_frame())
+                .with("/Music/Album/cover.png", png_cover()),
+        );
+        let progress = Arc::new(Recorder::default());
+        let task = test_task(TaskKind::Scan, "My Disk", "/Music/Album/album.cue", "album.cue");
+        let ctx = test_ctx(dir.path(), Arc::clone(&db), vfs, task, progress);
+
+        ingest_remote_file(&ctx).await.unwrap();
+        let slices = db.list_cue_slices().unwrap();
+        assert_eq!(slices[0].cover_state, 2);
+        let cover_dir = &ctx.paths.cover_dir;
+        assert!(thumbs::thumb_path(cover_dir, "My Disk", "/Music/Album/album.mp3").exists());
+        assert!(!thumbs::thumb_path(cover_dir, "My Disk", "/Music/Album/album.mp3#cue:1").exists());
     }
 
     #[tokio::test]
