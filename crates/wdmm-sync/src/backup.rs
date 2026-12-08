@@ -11,7 +11,12 @@ use crate::cover::{self, CoverRoots};
 use crate::SyncError;
 use crate::SyncResult;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use wdmm_core::models::CloudAccount;
+use wdmm_core::track_identity::{
+    cue_id_for, music_id_for_cue_slice, music_id_for_remote, normalize_source_name,
+};
+use wdmm_storage::{account_name_key, CueAlbum};
 use std::path::Path;
 use std::sync::Arc;
 use wdmm_drivers::{WdmmVfs, CloudFileItem};
@@ -660,6 +665,120 @@ fn slice_cover_path(slice: &wdmm_storage::CueSlice) -> &str {
         .unwrap_or(&slice.remote_path)
 }
 
+/// Source-name resolution for one restore.
+///
+/// Library rows bind to the file-source **name**. Older backups may still
+/// carry a device-local account id in a source field, so every account seen in
+/// the CREDENTIALS section (and every local account) contributes its
+/// `id → name` pair; a source string that equals such an id is translated to
+/// that account's name.
+#[derive(Default)]
+struct RestoreSources {
+    id_to_name: HashMap<String, String>,
+    key_to_name: HashMap<String, String>,
+    /// Backup `cue_id` → cue sheet remote path, from the CUEALBUMS section.
+    cue_path_by_backup_id: HashMap<String, String>,
+    /// Backup manga id → restored manga id.
+    manga_ids: HashMap<String, String>,
+}
+
+impl RestoreSources {
+    fn from_local(lib: &LibraryDatabase) -> Self {
+        let mut sources = Self::default();
+        for account in lib.list_accounts().unwrap_or_default() {
+            sources.note(&account.id, &account.display_name);
+        }
+        sources
+    }
+
+    fn note(&mut self, id: &str, name: &str) {
+        let name = normalize_source_name(name);
+        if name.is_empty() {
+            return;
+        }
+        if !id.is_empty() {
+            self.id_to_name.insert(id.to_string(), name.clone());
+        }
+        self.key_to_name
+            .entry(account_name_key(&name))
+            .or_insert(name);
+    }
+
+    /// The binding name for a backup source field (a name, or an old account id).
+    fn resolve(&self, source: &str) -> String {
+        if let Some(name) = self.key_to_name.get(&account_name_key(source)) {
+            return name.clone();
+        }
+        if let Some(name) = self.id_to_name.get(source) {
+            return name.clone();
+        }
+        normalize_source_name(source)
+    }
+
+    /// Restore one backup account, bound by name: a local account with the
+    /// same case-folded name is updated in place and keeps its device-local
+    /// id; otherwise a fresh local id is minted. The backup's id is only
+    /// recorded for source translation.
+    fn restore_account(
+        &mut self,
+        lib: &LibraryDatabase,
+        backup_id: &str,
+        mut account: CloudAccount,
+    ) -> SyncResult<()> {
+        let name = normalize_source_name(if account.display_name.trim().is_empty() {
+            account.base_url.as_deref().unwrap_or("")
+        } else {
+            &account.display_name
+        });
+        if name.is_empty() {
+            return Ok(());
+        }
+        self.note(backup_id, &name);
+        // Keep the local spelling when only the case differs.
+        let name = self.key_to_name[&account_name_key(&name)].clone();
+        account.id = match lib.account_id_for_name(&name)? {
+            Some(local_id) => local_id,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        account.display_name = name;
+        lib.insert_account(&account)?;
+        Ok(())
+    }
+}
+
+
+
+/// `"cue" + "\0" + source + "\0" + cuePath`: the CUE cache group used by ingest.
+fn cue_cache_group(source: &str, cue_remote_path: &str) -> String {
+    format!(
+        "cue\u{0}{}\u{0}{}",
+        normalize_source_name(source),
+        wdmm_core::track_identity::normalize_remote_path(cue_remote_path)
+    )
+}
+
+/// Audio path behind a slice's virtual `<audio>#cue:<n>` remote path.
+fn strip_cue_marker(remote_path: &str) -> &str {
+    match remote_path.rfind("#cue:") {
+        Some(index) => &remote_path[..index],
+        None => remote_path,
+    }
+}
+
+/// Binding name and cue sheet path of a backup slice, if the cue path is known.
+fn slice_binding(
+    sources: &RestoreSources,
+    source: &str,
+    backup_cue_id: &str,
+    cue_remote_path: Option<&str>,
+) -> Option<(String, String)> {
+    let cue_path = cue_remote_path
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .or_else(|| sources.cue_path_by_backup_id.get(backup_cue_id).cloned())?;
+    Some((sources.resolve(source), cue_path))
+}
+
 pub fn restore_backup_bytes(
     lib: &LibraryDatabase,
     dmr: Option<&DmrPrefsDatabase>,
@@ -674,16 +793,16 @@ pub fn restore_backup_bytes(
     // Collect (stem, cover_index) pairs during binary TRACKS restore for later file writing
     let mut music_cover_needs: Vec<(String, u32)> = Vec::new();
 
-    // CREDENTIALS: dual-read Android nested WDMMCV01 OR Core JSON
+    let mut sources = RestoreSources::from_local(lib);
+
+    // CREDENTIALS: dual-read Android nested WDMMCV01 OR Core JSON.
+    // Accounts bind by name: the backup's account id is only remembered so
+    // older backups whose rows reference it can be translated to the name.
     if let Some(raw) = sections.get(&SEC_CREDENTIALS) {
         if looks_like_json(raw) {
             // Core JSON: array of account objects
             let arr: Vec<serde_json::Value> = serde_json::from_slice(raw)?;
             for v in arr {
-                let id = v["id"].as_str().unwrap_or("").to_string();
-                if id.is_empty() {
-                    continue;
-                }
                 let creds = if let Some(b64) = v["credentials_b64"].as_str() {
                     use base64::Engine;
                     base64::engine::general_purpose::STANDARD
@@ -692,14 +811,14 @@ pub fn restore_backup_bytes(
                 } else {
                     Vec::new()
                 };
-                let account = wdmm_core::models::CloudAccount {
-                    id: id.clone(),
+                let account = CloudAccount {
+                    id: String::new(),
                     provider_type: v["provider_type"].as_str().unwrap_or("webdav").into(),
                     display_name: v["display_name"].as_str().unwrap_or("").into(),
                     base_url: v["base_url"].as_str().map(|s| s.to_string()),
                     credentials_encrypted: creds,
                 };
-                let _ = lib.insert_account(&account);
+                sources.restore_account(lib, v["id"].as_str().unwrap_or(""), account)?;
             }
         } else if raw.starts_with(b"WDMMCV01") {
             // Android nested vault: parse WDMMCV01 container
@@ -709,10 +828,7 @@ pub fn restore_backup_bytes(
                 // section 5 = CREDENTIALS inside vault
                 let vault_records = decode_records(creds_raw, VAULT_ACCOUNT_INT_TAGS)?;
                 for rec in vault_records {
-                    let id = rec.get(&TAG_VAULT_ID).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if id.is_empty() {
-                        continue;
-                    }
+                    let id = rec.get(&TAG_VAULT_ID).and_then(|v| v.as_str()).unwrap_or("");
                     let name = rec.get(&TAG_VAULT_NAME).and_then(|v| v.as_str()).unwrap_or("");
                     let provider = rec.get(&TAG_VAULT_PROVIDER).and_then(|v| v.as_str()).unwrap_or("webdav");
                     let url = rec.get(&TAG_VAULT_URL).and_then(|v| v.as_str()).unwrap_or("");
@@ -750,18 +866,37 @@ pub fn restore_backup_bytes(
                         serde_json::Value::Object(config)
                     };
 
-                    let account = wdmm_core::models::CloudAccount {
-                        id: id.clone(),
+                    let account = CloudAccount {
+                        id: String::new(),
                         provider_type: provider.to_string(),
                         display_name: name.to_string(),
                         base_url: if url.is_empty() { None } else { Some(url.to_string()) },
                         credentials_encrypted: serde_json::to_vec(&creds_json).unwrap_or_default(),
                     };
-                    let _ = lib.insert_account(&account);
+                    sources.restore_account(lib, id, account)?;
                 }
             }
         }
         notes.push("credentials");
+    }
+
+    // CUEALBUMS before TRACKS: slices reference their album (foreign key), and
+    // a slice without its own cue-path tag finds the cue path through the
+    // backup album id recorded here.
+    if let Some(raw) = sections.get(&SEC_CUEALBUMS) {
+        if let Ok(albums) = serde_json::from_slice::<Vec<CueAlbum>>(raw) {
+            for mut album in albums {
+                let source = sources.resolve(&album.source_name);
+                sources
+                    .cue_path_by_backup_id
+                    .insert(album.cue_id.clone(), album.cue_remote_path.clone());
+                album.cue_id = cue_id_for(&source, &album.cue_remote_path);
+                album.cache_group_id = Some(cue_cache_group(&source, &album.cue_remote_path));
+                album.source_name = source;
+                lib.upsert_cue_album(&album)?;
+            }
+            notes.push("cue_albums");
+        }
     }
 
     // TRACKS: dual-read Android deflated binary records OR Core JSON
@@ -769,21 +904,16 @@ pub fn restore_backup_bytes(
         if looks_like_json(raw) {
             // Core JSON
             if let Ok(tracks) = serde_json::from_slice::<Vec<wdmm_core::models::LibraryTrack>>(raw) {
-                for t in tracks {
-                    let _ = lib.upsert_track(&t);
+                for mut t in tracks {
+                    t.account_id = sources.resolve(&t.account_id);
+                    t.id = music_id_for_remote(&t.account_id, &t.remote_path);
+                    lib.upsert_track(&t)?;
                 }
             }
         } else {
             // Android binary track records
             used_android_binary = true;
             if let Ok(track_records) = decode_records(raw, TRACK_INT_TAGS) {
-                // Map account display names for track source_name lookup
-                let accounts = lib.list_accounts().unwrap_or_default();
-                let account_map: std::collections::HashMap<String, String> = accounts
-                    .iter()
-                    .map(|a| (a.display_name.clone(), a.id.clone()))
-                    .collect();
-
                 for rec in track_records {
                     let source = rec.get(&TAG_TRACK_SOURCE).and_then(|v| v.as_str()).unwrap_or("");
                     let remote_path = rec.get(&TAG_TRACK_REMOTE_PATH).and_then(|v| v.as_str()).unwrap_or("");
@@ -792,24 +922,56 @@ pub fn restore_backup_bytes(
                     }
 
                     // Check if this is a CUE slice (has cueId tag)
-                    if let Some(cue_id) = rec.get(&TAG_TRACK_CUE_ID).and_then(|v| v.as_str()) {
-                        // This is a CUE slice — restore to cue_slices table
+                    if let Some(backup_cue_id) = rec.get(&TAG_TRACK_CUE_ID).and_then(|v| v.as_str()) {
+                        let cue_remote_path = rec
+                            .get(&TAG_TRACK_CUE_REMOTE_PATH)
+                            .and_then(|v| v.as_str());
+                        let Some((source, cue_path)) =
+                            slice_binding(&sources, source, backup_cue_id, cue_remote_path)
+                        else {
+                            // Without the cue sheet path the slice id cannot be
+                            // derived; a later scan of the cue sheet recreates it.
+                            continue;
+                        };
                         use wdmm_storage::CueSlice;
                         let title = rec.get(&TAG_TRACK_TITLE).and_then(|v| v.as_str())
                             .or_else(|| rec.get(&TAG_TRACK_FILENAME).and_then(|v| v.as_str()))
                             .unwrap_or("")
                             .to_string();
                         let file_name = rec.get(&TAG_TRACK_FILENAME).and_then(|v| v.as_str()).unwrap_or("");
-                        let music_id = wdmm_core::identity::track_identity(remote_path);
+                        let track_index = rec.get(&TAG_TRACK_CUE_TRACK_INDEX).and_then(|v| v.as_int()).unwrap_or(0);
+                        let audio_remote_path = rec
+                            .get(&TAG_TRACK_AUDIO_REMOTE_PATH)
+                            .and_then(|v| v.as_str())
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| strip_cue_marker(remote_path).to_string());
+                        let cue_id = cue_id_for(&source, &cue_path);
+                        let cache_group = cue_cache_group(&source, &cue_path);
+                        if !lib.list_cue_albums()?.iter().any(|album| album.cue_id == cue_id) {
+                            lib.upsert_cue_album(&CueAlbum {
+                                cue_id: cue_id.clone(),
+                                source_name: source.clone(),
+                                cue_remote_path: cue_path.clone(),
+                                title: None,
+                                performer: None,
+                                cache_group_id: Some(cache_group.clone()),
+                                created_at: chrono::Utc::now().to_rfc3339(),
+                            })?;
+                        }
 
                         let slice = CueSlice {
-                            music_id,
-                            cue_id: cue_id.to_string(),
-                            audio_music_id: rec.get(&TAG_TRACK_AUDIO_MUSIC_ID).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            source_name: source.to_string(),
+                            music_id: music_id_for_cue_slice(
+                                &source,
+                                &cue_path,
+                                u32::try_from(track_index).unwrap_or(0),
+                            ),
+                            cue_id,
+                            audio_music_id: music_id_for_remote(&source, &audio_remote_path),
+                            source_name: source.clone(),
                             remote_path: remote_path.to_string(),
                             file_name: file_name.to_string(),
-                            track_index: rec.get(&TAG_TRACK_CUE_TRACK_INDEX).and_then(|v| v.as_int()).unwrap_or(0),
+                            track_index,
                             title: if title.is_empty() { None } else { Some(title) },
                             artist: rec.get(&TAG_TRACK_ARTIST).and_then(|v| v.as_str()).map(|s| s.to_string()),
                             album_artist: rec.get(&TAG_TRACK_ALBUM_ARTIST).and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -824,20 +986,20 @@ pub fn restore_backup_bytes(
                             bitrate: rec.get(&TAG_TRACK_BITRATE).and_then(|v| v.as_int()),
                             sample_rate: rec.get(&TAG_TRACK_SAMPLE_RATE).and_then(|v| v.as_int()),
                             cover_state: 0,
-                            audio_remote_path: rec.get(&TAG_TRACK_AUDIO_REMOTE_PATH).and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            audio_remote_path: Some(audio_remote_path.clone()),
                             clip_start_ms: rec.get(&TAG_TRACK_CLIP_START_MS).and_then(|v| v.as_int()),
                             clip_end_ms: rec.get(&TAG_TRACK_CLIP_END_MS).and_then(|v| v.as_int()),
-                            cache_group_id: rec.get(&TAG_TRACK_CACHE_GROUP_ID).and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            cache_group_id: Some(cache_group),
                             rev: rec.get(&TAG_TRACK_REV).and_then(|v| v.as_int()).unwrap_or(0),
                             last_downloaded_at: rec.get(&TAG_TRACK_LAST_DOWNLOADED_AT).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                             last_tag_read_at: rec.get(&TAG_TRACK_LAST_TAG_READ_AT).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                             remote_missing: 0,
                         };
-                        let _ = lib.upsert_cue_slice(&slice);
-                        // Collect cover need for file writing after all tracks are processed
+                        lib.upsert_cue_slice(&slice)?;
+                        // Slices share their backing audio file's thumb.
                         if cover_roots.is_some() {
                             if let Some(ci) = rec.get(&TAG_TRACK_COVER_INDEX).and_then(|v| v.as_int()) {
-                                let stem = cover::music_cover_stem(source, remote_path);
+                                let stem = cover::music_cover_stem(&source, &audio_remote_path);
                                 music_cover_needs.push((stem, ci as u32));
                             }
                         }
@@ -849,12 +1011,11 @@ pub fn restore_backup_bytes(
                             .unwrap_or("")
                             .to_string();
 
-                        let account_id = account_map.get(source).cloned().unwrap_or_else(|| source.to_string());
-                        let id = wdmm_core::identity::track_identity(remote_path);
+                        let source = sources.resolve(source);
 
                         let track = wdmm_core::models::LibraryTrack {
-                            id,
-                            account_id,
+                            id: music_id_for_remote(&source, remote_path),
+                            account_id: source.clone(),
                             remote_path: remote_path.to_string(),
                             title,
                             artist: rec.get(&TAG_TRACK_ARTIST).and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -873,11 +1034,11 @@ pub fn restore_backup_bytes(
                             mime_type: None,
                             cover_state: 0,
                         };
-                        let _ = lib.upsert_track(&track);
+                        lib.upsert_track(&track)?;
                         // Collect cover need for file writing after all tracks are processed
                         if cover_roots.is_some() {
                             if let Some(ci) = rec.get(&TAG_TRACK_COVER_INDEX).and_then(|v| v.as_int()) {
-                                let stem = cover::music_cover_stem(source, remote_path);
+                                let stem = cover::music_cover_stem(&source, remote_path);
                                 music_cover_needs.push((stem, ci as u32));
                             }
                         }
@@ -887,7 +1048,6 @@ pub fn restore_backup_bytes(
         }
         notes.push("tracks");
     }
-
     // Write music cover files if COVERS section present and roots configured.
     // coverIndex stored in track records maps to the 0-based index in the COVERS section.
     if let (Some(roots), Some(raw_covers)) = (cover_roots, sections.get(&SEC_COVERS)) {
@@ -918,10 +1078,11 @@ pub fn restore_backup_bytes(
                 for it in items {
                     if let Ok(pl) = serde_json::from_value::<Playlist>(it["playlist"].clone()) {
                         let _ = lib.upsert_playlist(&pl);
-                        if let Ok(entries) =
+                        if let Ok(mut entries) =
                             serde_json::from_value::<Vec<PlaylistEntry>>(it["entries"].clone())
                         {
-                            let _ = lib.set_playlist_entries(&pl.id, &entries);
+                            rebind_playlist_entries(lib, &sources, &mut entries)?;
+                            lib.set_playlist_entries(&pl.id, &entries)?;
                         }
                     }
                 }
@@ -933,9 +1094,10 @@ pub fn restore_backup_bytes(
             if let Ok(pl_records) = decode_records(raw, &[]) {
                 for rec in pl_records {
                     if let Some(blob) = rec.get(&TAG_PL_BLOB).and_then(|v| v.as_bytes()) {
-                        if let Ok(pl_data) = decode_playlist_wdmmpl01(blob) {
-                            let _ = lib.upsert_playlist(&pl_data.0);
-                            let _ = lib.set_playlist_entries(&pl_data.0.id, &pl_data.1);
+                        if let Ok((pl, mut entries)) = decode_playlist_wdmmpl01(blob) {
+                            rebind_playlist_entries(lib, &sources, &mut entries)?;
+                            lib.upsert_playlist(&pl)?;
+                            lib.set_playlist_entries(&pl.id, &entries)?;
                         }
                     }
                 }
@@ -947,21 +1109,17 @@ pub fn restore_backup_bytes(
     if let Some(raw) = sections.get(&SEC_SETTINGS) {
         if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(raw) {
             for (k, v) in map {
-                let _ = lib.save_kv(&k, &v);
+                let value = if k == wdmm_storage::BACKFILL_ROOTS_KEY {
+                    rebind_backfill_roots(&sources, &v)
+                } else {
+                    v
+                };
+                let _ = lib.save_kv(&k, &value);
             }
             notes.push("settings");
         }
     }
 
-    // CUEALBUMS: restore CUE album records
-    if let Some(raw) = sections.get(&SEC_CUEALBUMS) {
-        if let Ok(albums) = serde_json::from_slice::<Vec<wdmm_storage::CueAlbum>>(raw) {
-            for album in albums {
-                let _ = lib.upsert_cue_album(&album);
-            }
-            notes.push("cue_albums");
-        }
-    }
 
     // PASS_CHECK: verify passphrase check token if present (informational only during restore)
     if let Some(raw) = sections.get(&SEC_PASS_CHECK) {
@@ -991,8 +1149,19 @@ pub fn restore_backup_bytes(
                     // ignores it when deserialising into Manga (which has no such field), so the
                     // DB upsert never sees it — no explicit stripping needed.
                     let cover_index = m.get("cover_index").and_then(|v| v.as_u64()).map(|v| v as u32);
-                    if let Ok(manga) = serde_json::from_value::<wdmm_storage::Manga>(m.clone()) {
-                        let _ = lib.upsert_manga(&manga);
+                    if let Ok(mut manga) = serde_json::from_value::<wdmm_storage::Manga>(m.clone()) {
+                        let source = sources.resolve(&manga.source_name);
+                        if source != manga.source_name {
+                            // Manga ids derive from the stored name; image
+                            // albums keep their own ids (as in the v22 repair).
+                            if manga.format != "images" {
+                                let new_id = wdmm_storage::manga_id_for_remote(&source, &manga.remote_path);
+                                sources.manga_ids.insert(manga.id.clone(), new_id.clone());
+                                manga.id = new_id;
+                            }
+                            manga.source_name = source;
+                        }
+                        lib.upsert_manga(&manga)?;
                         // Write manga cover file
                         if let (Some(roots), Some(ci)) = (cover_roots, cover_index) {
                             let stem = cover::manga_cover_stem(&manga.id);
@@ -1015,10 +1184,14 @@ pub fn restore_backup_bytes(
             if let Some(arr) = v.get("pages").and_then(|x| x.as_array()) {
                 for block in arr {
                     let mid = block["manga_id"].as_str().unwrap_or("");
-                    if let Ok(pages) =
+                    let mid = sources.manga_ids.get(mid).map(String::as_str).unwrap_or(mid);
+                    if let Ok(mut pages) =
                         serde_json::from_value::<Vec<wdmm_storage::MangaPage>>(block["pages"].clone())
                     {
-                        let _ = lib.replace_pages(mid, &pages);
+                        for page in &mut pages {
+                            page.manga_id = mid.to_string();
+                        }
+                        lib.replace_pages(mid, &pages)?;
                     }
                 }
             }
@@ -1028,7 +1201,8 @@ pub fn restore_backup_bytes(
                         p.get("manga_id").and_then(|x| x.as_str()),
                         p.get("page_index").and_then(|x| x.as_i64()),
                     ) {
-                        let _ = lib.set_progress(mid, idx);
+                        let mid = sources.manga_ids.get(mid).map(String::as_str).unwrap_or(mid);
+                        lib.set_progress(mid, idx)?;
                     }
                 }
             }
@@ -1049,6 +1223,63 @@ pub fn restore_backup_bytes(
         ""
     };
     Ok(format!("ok:restored:{}{}", notes.join(","), suffix))
+}
+
+/// Rebind restored playlist entries to source names and recompute their
+/// music ids the way the library rows were restored.
+///
+/// A CUE entry (it carries a cue index, or its path is `<audio>#cue:<n>`)
+/// takes the id of the restored slice with the same source and virtual path;
+/// without such a slice its id is left as stored.
+fn rebind_playlist_entries(
+    lib: &LibraryDatabase,
+    sources: &RestoreSources,
+    entries: &mut [PlaylistEntry],
+) -> SyncResult<()> {
+    let slices = lib.list_cue_slices()?;
+    for entry in entries {
+        let source = sources.resolve(&entry.source_name);
+        let is_cue = entry.cue_track_index.is_some() || entry.remote_path.contains("#cue:");
+        if is_cue {
+            if let Some(slice) = slices.iter().find(|slice| {
+                slice.source_name == source && slice.remote_path == entry.remote_path
+            }) {
+                entry.music_id = slice.music_id.clone();
+            }
+        } else {
+            entry.music_id = music_id_for_remote(&source, &entry.remote_path);
+        }
+        entry.source_name = source;
+    }
+    Ok(())
+}
+
+/// Rewrite backup backfill roots to `[{"sourceName","path"}]`, translating
+/// legacy `accountId` values (a name or an old account id) through `sources`.
+fn rebind_backfill_roots(sources: &RestoreSources, raw: &str) -> String {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let named = field("sourceName");
+        let bound = if named.is_empty() { field("accountId") } else { named };
+        let source = sources.resolve(&bound);
+        let path = field("path");
+        if source.is_empty() || !seen.insert((source.clone(), path.clone())) {
+            continue;
+        }
+        out.push(json!({ "sourceName": source, "path": path }));
+    }
+    serde_json::Value::Array(out).to_string()
 }
 
 /// Decode a WDMMPL01 playlist blob → (Playlist, entries).
@@ -1436,7 +1667,10 @@ mod tests {
         let accounts = lib.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         let acc = &accounts[0];
-        assert_eq!(acc.id, "vault_001");
+        // Accounts bind by name; the backup id is another device's handle and
+        // a fresh device-local id is minted instead.
+        assert_ne!(acc.id, "vault_001");
+        assert!(uuid::Uuid::parse_str(&acc.id).is_ok());
         assert_eq!(acc.display_name, "MyWebDAV");
         assert_eq!(acc.provider_type, "webdav");
         assert_eq!(acc.base_url.as_deref(), Some("https://dav.example.com"));
@@ -1554,7 +1788,10 @@ mod tests {
         let entries = lib.list_playlist_entries(&pl.id).unwrap();
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
-        assert_eq!(entry.music_id, "track_001");
+        assert_eq!(
+            entry.music_id,
+            music_id_for_remote("source_001", "/music/track.mp3")
+        );
         assert_eq!(entry.source_name, "source_001");
         assert_eq!(entry.remote_path, "/music/track.mp3");
         assert_eq!(entry.title, "Track Title");
@@ -2117,5 +2354,146 @@ mod tests {
         let probe = probe_backup_bytes(&bytes, "pw");
         assert_eq!(probe.version, 0);
         assert!(probe.created_at.is_none());
+    }
+fn vault_record(id: &str, name: &str) -> Vec<u8> {
+        encode_record(
+            &[
+                (TAG_VAULT_ID, id.as_bytes()),
+                (TAG_VAULT_NAME, name.as_bytes()),
+                (TAG_VAULT_PROVIDER, b"webdav"),
+                (TAG_VAULT_URL, b"https://dav.example.com"),
+            ],
+            &[],
+        )
+    }
+
+    fn account(id: &str, name: &str) -> wdmm_core::models::CloudAccount {
+        wdmm_core::models::CloudAccount {
+            id: id.into(),
+            provider_type: "webdav".into(),
+            display_name: name.into(),
+            base_url: None,
+            credentials_encrypted: vec![],
+        }
+    }
+
+    #[test]
+    fn restore_binds_android_tracks_by_source_name_with_name_derived_ids() {
+        // Old Android-style backup: the vault id and the track source are the
+        // exporting device's account UUID.
+        let mut vault = vault_record("uuid-old-device", "NAS");
+        let mut track = encode_record(
+            &[
+                (TAG_TRACK_SOURCE, b"uuid-old-device"),
+                (TAG_TRACK_REMOTE_PATH, b"/Music/a.flac"),
+                (TAG_TRACK_TITLE, b"A"),
+            ],
+            &[],
+        );
+        vault.push(0);
+        track.push(0);
+        let bk = build_bk_container(&[
+            (SEC_CREDENTIALS, build_cv_container(vault)),
+            (SEC_TRACKS, track),
+        ]);
+
+        let lib = LibraryDatabase::open(Path::new(":memory:")).unwrap();
+        restore_backup_bytes(&lib, None, &bk, "", None).unwrap();
+
+        let accounts = lib.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].display_name, "NAS");
+        assert_ne!(accounts[0].id, "uuid-old-device");
+
+        let tracks = lib.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].account_id, "NAS");
+        assert_eq!(tracks[0].id, music_id_for_remote("NAS", "/Music/a.flac"));
+    }
+
+    #[test]
+    fn restore_credentials_overwrite_the_same_name_local_account_in_place() {
+        let mut vault = vault_record("uuid-other-device", "nas");
+        vault.push(0);
+        let bk = build_bk_container(&[(SEC_CREDENTIALS, build_cv_container(vault))]);
+
+        let lib = LibraryDatabase::open(Path::new(":memory:")).unwrap();
+        lib.insert_account(&account("local-id", "NAS")).unwrap();
+        restore_backup_bytes(&lib, None, &bk, "", None).unwrap();
+
+        let accounts = lib.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1, "same-name backup account must not add a row");
+        assert_eq!(accounts[0].id, "local-id");
+        assert_eq!(accounts[0].display_name, "NAS");
+    }
+
+    #[test]
+    fn restore_recomputes_cue_album_and_slice_ids_from_the_source_name() {
+        use wdmm_storage::{CueAlbum, CueSlice};
+        let src = LibraryDatabase::open(Path::new(":memory:")).unwrap();
+        src.insert_account(&account("acc", "NAS")).unwrap();
+        src.upsert_cue_album(&CueAlbum {
+            cue_id: "old-cue-id".into(),
+            source_name: "NAS".into(),
+            cue_remote_path: "/m/album.cue".into(),
+            title: None,
+            performer: None,
+            cache_group_id: Some("old-group".into()),
+            created_at: "2024-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        src.upsert_cue_slice(&CueSlice {
+            music_id: "old-slice-id".into(),
+            cue_id: "old-cue-id".into(),
+            source_name: "NAS".into(),
+            remote_path: "/m/album.flac#cue:2".into(),
+            file_name: "t".into(),
+            track_index: 2,
+            audio_remote_path: Some("/m/album.flac".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let bk = build_backup_bytes(&src, None, "", None).unwrap();
+
+        let dst = LibraryDatabase::open(Path::new(":memory:")).unwrap();
+        restore_backup_bytes(&dst, None, &bk, "", None).unwrap();
+
+        let albums = dst.list_cue_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].cue_id, cue_id_for("NAS", "/m/album.cue"));
+        assert_eq!(
+            albums[0].cache_group_id.as_deref(),
+            Some(cue_cache_group("NAS", "/m/album.cue").as_str())
+        );
+        let slices = dst.list_cue_slices().unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].music_id, music_id_for_cue_slice("NAS", "/m/album.cue", 2));
+        assert_eq!(slices[0].cue_id, cue_id_for("NAS", "/m/album.cue"));
+        assert_eq!(slices[0].audio_music_id, music_id_for_remote("NAS", "/m/album.flac"));
+        assert_eq!(slices[0].source_name, "NAS");
+    }
+
+    #[test]
+    fn restore_normalizes_core_json_tracks() {
+        let json = serde_json::to_vec(&vec![wdmm_core::models::LibraryTrack {
+            id: wdmm_core::identity::track_identity("/m/a.flac"),
+            account_id: "uuid-1".into(),
+            remote_path: "/m/a.flac".into(),
+            title: "A".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        let mut vault = vault_record("uuid-1", "NAS");
+        vault.push(0);
+        let bk = build_bk_container(&[
+            (SEC_CREDENTIALS, build_cv_container(vault)),
+            (SEC_TRACKS, json),
+        ]);
+        let lib = LibraryDatabase::open(Path::new(":memory:")).unwrap();
+        restore_backup_bytes(&lib, None, &bk, "", None).unwrap();
+        let tracks = lib.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].account_id, "NAS");
+        assert_eq!(tracks[0].id, music_id_for_remote("NAS", "/m/a.flac"));
     }
 }
