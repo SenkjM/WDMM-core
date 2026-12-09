@@ -18,6 +18,7 @@ pub mod download;
 pub mod ingest;
 pub mod manga;
 pub mod match_remote;
+pub mod range_zip;
 pub mod platform;
 pub mod retag;
 pub mod scan;

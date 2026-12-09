@@ -11,10 +11,10 @@
 //!
 //! ## Differences from the Dart executor (migration note)
 //!
-//! * `WdmmVfs` has no ranged *file* reader, so the scrape whole-file path
-//!   downloads the CBZ through [`WdmmVfs::get_content_range`] into the queue
-//!   payload directory first. Dart read ranges lazily (`CbzRangeZip`); the
-//!   driver-level range API is the same one the download executor uses.
+//! * Scrape uses [`crate::range_zip`] over VFS ranges (central directory +
+//!   ComicInfo + first image). When the server ignores Range it falls back to
+//!   a whole-archive download kept under `manga_cache` (same path the reader
+//!   checks), not a deleted queue scratch file.
 //! * Cover bytes are written unchanged. Dart resized to the user's
 //!   `mangaCoverThumbSizePx` (default 500) inside `writeMangaCoverThumb`;
 //!   `JobCtx` carries no settings, so the FFI/settings layer must resize later
@@ -33,6 +33,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -242,9 +243,12 @@ async fn consume_scrape_payload(payload: Option<&Path>) {
     }
 }
 
-/// `_runMangaScrape`: read the packed CBZ, adopt ComicInfo metadata, replace
-/// the page list with the archive's image entries, and keep the first page as
-/// the cover.
+/// `_runMangaScrape`: read the packed CBZ via Range (or a local manga cache
+/// copy), adopt ComicInfo metadata, replace the page list with the archive's
+/// image entries, and keep the first page as the cover.
+///
+/// When the server ignores Range, the whole archive is downloaded into
+/// `manga_cache` and kept there so later reads reuse it.
 async fn run_scrape(ctx: &JobCtx) -> JobOutcome {
     let (manga_id, payload) = match resolve_scrape_target(ctx).await {
         Ok(target) => (target.manga_id, target.payload),
@@ -263,44 +267,16 @@ async fn run_scrape(ctx: &JobCtx) -> JobOutcome {
 
     ctx.progress.units(0, Some(2));
     let remote = ctx.task.remote_path.clone();
-    let scratch = ctx
-        .paths
-        .payload_dir
-        .join(format!("{}.scrape.cbz", ctx.task.id));
-    let total = match download_remote_to(ctx, &remote, &scratch).await {
-        Ok(total) => total,
+    let cache_paths = CachePaths::new(&ctx.paths.cache_root);
+    let manga_cache = cache_paths.manga_file_for(&row.remote_path, &row.source_name);
+
+    let parsed = match scrape_archive(ctx, &remote, &manga_cache).await {
+        Ok(parsed) => parsed,
         Err(outcome) => return outcome,
     };
-    if total == 0 {
-        let _ = fs::remove_file(&scratch).await;
-        return failed(
-            format!("err.cloud.notFound|{remote}"),
-            FailureCategory::Other,
-        );
-    }
 
-    let mut archive = match cbz::open_cbz_path(&scratch) {
-        Ok(archive) => archive,
-        Err(error) => {
-            let _ = fs::remove_file(&scratch).await;
-            return failed(error, FailureCategory::VfsData);
-        }
-    };
-
-    let comic_info = archive.comic_info();
-    let image_names = archive.sorted_image_names();
-    let image_indices = archive.sorted_image_indices();
-    let cover = match image_indices.first() {
-        Some(index) => match archive.read_entry(*index) {
-            Ok(bytes) if !bytes.is_empty() => Some(bytes),
-            _ => None,
-        },
-        None => None,
-    };
-    drop(archive);
-    let _ = fs::remove_file(&scratch).await;
-
-    let pages: Vec<MangaPage> = image_names
+    let pages: Vec<MangaPage> = parsed
+        .image_names
         .iter()
         .enumerate()
         .map(|(index, name)| MangaPage {
@@ -313,7 +289,7 @@ async fn run_scrape(ctx: &JobCtx) -> JobOutcome {
     // Write the cover bytes first so the metadata write below can flip
     // `cover_state` in the same revision instead of bumping `rev` twice.
     let mut has_cover = false;
-    if let Some(bytes) = cover {
+    if let Some(bytes) = parsed.cover {
         match write_cover(ctx, &manga_id, &bytes).await {
             Ok(written) => has_cover = written,
             Err(error) => ctx.progress.note(&format!("cover write failed: {error}")),
@@ -325,7 +301,7 @@ async fn run_scrape(ctx: &JobCtx) -> JobOutcome {
     if has_cover {
         updated.cover_state = 2;
     }
-    if let Some(info) = &comic_info {
+    if let Some(info) = &parsed.comic_info {
         if let Some(title) = non_empty_opt(&info.title) {
             updated.title = title;
         }
@@ -352,6 +328,88 @@ async fn run_scrape(ctx: &JobCtx) -> JobOutcome {
     consume_scrape_payload(payload.as_deref()).await;
     ctx.progress.units(2, Some(2));
     JobOutcome::Completed
+}
+
+/// Resolve scrape bytes: local manga cache -> Range ZIP -> whole-archive
+/// fallback kept in manga cache.
+async fn scrape_archive(
+    ctx: &JobCtx,
+    remote: &str,
+    manga_cache: &Path,
+) -> Result<crate::range_zip::ScrapeParse, JobOutcome> {
+    if matches!(fs::metadata(manga_cache).await, Ok(meta) if meta.len() > 0) {
+        ctx.progress.note("scrape from local manga cache");
+        return crate::range_zip::scrape_from_local(manga_cache).map_err(|error| {
+            failed(error, FailureCategory::VfsData)
+        });
+    }
+
+    match scrape_via_range(ctx, remote).await {
+        Ok(parsed) => Ok(parsed),
+        Err(error) if error == "range_unsupported" => {
+            ctx.progress
+                .note("range unsupported; downloading whole archive into manga cache");
+            let total = download_remote_to(ctx, remote, manga_cache).await?;
+            if total == 0 {
+                let _ = fs::remove_file(manga_cache).await;
+                let _ = fs::remove_file(part_path(manga_cache)).await;
+                return Err(failed(
+                    format!("err.cloud.notFound|{remote}"),
+                    FailureCategory::Other,
+                ));
+            }
+            // Drop any leftover .part from a failed earlier attempt.
+            let _ = fs::remove_file(part_path(manga_cache)).await;
+            register_manga_cache_entry(ctx, manga_cache, total).await;
+            crate::range_zip::scrape_from_local(manga_cache).map_err(|error| {
+                // Keep the landed archive — it is still a valid cache file even
+                // if ComicInfo/cover parsing failed later.
+                failed(error, FailureCategory::VfsData)
+            })
+        }
+        Err(error) => Err(failed(error, FailureCategory::Dio)),
+    }
+}
+
+/// Open the remote CBZ through Range reads only (no whole-file scratch).
+async fn scrape_via_range(
+    ctx: &JobCtx,
+    remote: &str,
+) -> Result<crate::range_zip::ScrapeParse, String> {
+    let size = match ctx.vfs.get(remote).await {
+        Ok(item) => item.size,
+        Err(DriverError::NotFound(message)) => {
+            return Err(format!("err.cloud.notFound|{remote} ({message})"));
+        }
+        Err(error) => return Err(format!("{error}")),
+    };
+    if size == 0 {
+        return Err(format!("err.cloud.notFound|{remote}"));
+    }
+
+    let vfs = Arc::clone(&ctx.vfs);
+    let path = remote.to_string();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let source = crate::range_zip::CallbackSource::new(size, move |start, end_inclusive| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let vfs = Arc::clone(&vfs);
+            let path = path.clone();
+            runtime.spawn(async move {
+                let result = vfs
+                    .get_content_range(&path, start, Some(end_inclusive))
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            });
+            receiver
+                .recv()
+                .map_err(|_| "range fetch cancelled".to_string())?
+        });
+        crate::range_zip::scrape_from_source(Box::new(source))
+    })
+    .await
+    .map_err(|error| format!("err.manga.scrapeTask|{error}"))?
 }
 
 /// `_deletePackOriginIfMarked`: a pack-then-scrape chain deletes the loose
@@ -1977,6 +2035,147 @@ mod tests {
             MangaScrapeJob.run(ctx).await,
             JobOutcome::Completed
         ));
+    }
+
+
+    /// VFS that ignores Range and always returns the whole file.
+    struct WholeFileVfs {
+        inner: FakeVfs,
+    }
+
+    impl WholeFileVfs {
+        fn new(inner: FakeVfs) -> Self {
+            Self { inner }
+        }
+    }
+
+    #[async_trait]
+    impl WdmmVfs for WholeFileVfs {
+        async fn list(&self, path: &str) -> VfsResult<Vec<CloudFileItem>> {
+            self.inner.list(path).await
+        }
+        async fn get(&self, path: &str) -> VfsResult<CloudFileItem> {
+            self.inner.get(path).await
+        }
+        async fn mkdir(&self, path: &str) -> VfsResult<()> {
+            self.inner.mkdir(path).await
+        }
+        async fn rename(&self, old_path: &str, new_path: &str) -> VfsResult<()> {
+            self.inner.rename(old_path, new_path).await
+        }
+        async fn remove(&self, path: &str) -> VfsResult<()> {
+            self.inner.remove(path).await
+        }
+        async fn get_content(&self, path: &str) -> VfsResult<Vec<u8>> {
+            self.inner.get_content(path).await
+        }
+        async fn get_content_range(
+            &self,
+            path: &str,
+            _start: u64,
+            _end: Option<u64>,
+        ) -> VfsResult<Vec<u8>> {
+            self.inner.get_content(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn scrape_via_range_does_not_write_scratch_or_manga_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = memory_db();
+        let data = sample_cbz();
+        let vfs = Arc::new(FakeVfs::new().with_file("/Manga/Vol 1.cbz", data));
+        let ctx = build_ctx(
+            dir.path(),
+            task(TaskKind::MangaScrape, "t-scrape-range", Some("manga:m1")),
+            vfs,
+            Arc::new(Recorder::default()),
+            &db,
+        );
+        db.upsert_manga(&manga("m1", "cbz", "/Manga/Vol 1.cbz"))
+            .unwrap();
+
+        let outcome = MangaScrapeJob.run(ctx).await;
+        assert!(matches!(outcome, JobOutcome::Completed), "{outcome:?}");
+
+        let scratch = dir
+            .path()
+            .join("docs")
+            .join("queue_payloads")
+            .join("t-scrape-range.scrape.cbz");
+        assert!(!scratch.exists(), "range scrape must not leave a whole-file scratch");
+        let cache = CachePaths::new(dir.path().join("cache"))
+            .manga_file_for("/Manga/Vol 1.cbz", "nas");
+        assert!(!cache.exists(), "range scrape must not store a whole archive");
+        let row = db.get_manga("m1").unwrap().unwrap();
+        assert_eq!(row.title, "Volume One");
+        assert_eq!(row.page_count, 2);
+    }
+
+    #[tokio::test]
+    async fn scrape_range_unsupported_keeps_archive_in_manga_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = memory_db();
+        let data = sample_cbz();
+        let vfs = Arc::new(WholeFileVfs::new(
+            FakeVfs::new().with_file("/Manga/Vol 1.cbz", data.clone()),
+        ));
+        let ctx = build_ctx(
+            dir.path(),
+            task(TaskKind::MangaScrape, "t-scrape-whole", Some("manga:m1")),
+            vfs,
+            Arc::new(Recorder::default()),
+            &db,
+        );
+        db.upsert_manga(&manga("m1", "cbz", "/Manga/Vol 1.cbz"))
+            .unwrap();
+
+        let outcome = MangaScrapeJob.run(ctx).await;
+        assert!(matches!(outcome, JobOutcome::Completed), "{outcome:?}");
+
+        let scratch = dir
+            .path()
+            .join("docs")
+            .join("queue_payloads")
+            .join("t-scrape-whole.scrape.cbz");
+        assert!(!scratch.exists(), "fallback must not leave queue scratch");
+        let cache = CachePaths::new(dir.path().join("cache"))
+            .manga_file_for("/Manga/Vol 1.cbz", "nas");
+        assert!(cache.exists(), "fallback must retain manga cache archive");
+        assert_eq!(std::fs::read(&cache).unwrap(), data);
+        assert!(!part_path(&cache).exists(), "partial must not remain");
+        let row = db.get_manga("m1").unwrap().unwrap();
+        assert_eq!(row.title, "Volume One");
+        assert_eq!(row.page_count, 2);
+    }
+
+    #[tokio::test]
+    async fn scrape_prefers_existing_local_manga_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = memory_db();
+        let data = sample_cbz();
+        let cache = CachePaths::new(dir.path().join("cache"))
+            .manga_file_for("/Manga/Vol 1.cbz", "nas");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, &data).unwrap();
+
+        // Empty VFS — scrape must not need the network when cache exists.
+        let ctx = build_ctx(
+            dir.path(),
+            task(TaskKind::MangaScrape, "t-scrape-local", Some("manga:m1")),
+            Arc::new(FakeVfs::new()),
+            Arc::new(Recorder::default()),
+            &db,
+        );
+        db.upsert_manga(&manga("m1", "cbz", "/Manga/Vol 1.cbz"))
+            .unwrap();
+
+        let outcome = MangaScrapeJob.run(ctx).await;
+        assert!(matches!(outcome, JobOutcome::Completed), "{outcome:?}");
+        let row = db.get_manga("m1").unwrap().unwrap();
+        assert_eq!(row.title, "Volume One");
+        assert_eq!(row.page_count, 2);
+        assert!(cache.exists());
     }
 
     #[tokio::test]
